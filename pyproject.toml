@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpt-agent"
+version = "0.1.0"
+description = "Zero-dependency command-line AI agent: a GPT model with local file and shell tools over any OpenAI-compatible endpoint."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+gpt-agent = "gpt_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gpt_agent*"]

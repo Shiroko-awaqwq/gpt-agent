@@ -1,0 +1,12 @@
+* text=auto
+
+# Keep LF where CRLF would break things (shell launcher, CI, sources).
+gpt-agent text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+
+# Windows batch files need CRLF for goto labels to behave reliably.
+*.cmd text eol=crlf
