@@ -103,7 +103,6 @@ class OpenAIClient:
     def _build_payload(
         self,
         messages: list[dict[str, Any]],
-        tools: Optional[list[dict[str, Any]]],
         stream: bool,
         reasoning_effort: Optional[str],
         max_completion_tokens: int,
@@ -114,9 +113,6 @@ class OpenAIClient:
             "stream": bool(stream),
             "max_completion_tokens": int(max_completion_tokens),
         }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
         if stream:
@@ -135,14 +131,13 @@ class OpenAIClient:
     def chat(
         self,
         messages: list[dict[str, Any]],
-        tools: Optional[list[dict[str, Any]]] = None,
         *,
         stream: bool = True,
         reasoning_effort: Optional[str] = None,
         max_completion_tokens: int = 16000,
         on_text_delta: Optional[Callable[[str], None]] = None,
     ) -> AssistantTurn:
-        payload = self._build_payload(messages, tools, stream, reasoning_effort, max_completion_tokens)
+        payload = self._build_payload(messages, stream, reasoning_effort, max_completion_tokens)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         attempt = 0

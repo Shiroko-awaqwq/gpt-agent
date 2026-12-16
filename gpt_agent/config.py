@@ -24,16 +24,9 @@ DEFAULT_MODEL = "gpt-5.6-sol"
 DEFAULT_EFFORT = "medium"
 DEFAULT_MAX_TOKENS = 16000
 DEFAULT_REQUEST_TIMEOUT = 600.0
-DEFAULT_SHELL_TIMEOUT = 120.0
-DEFAULT_MAX_STEPS = 20
-DEFAULT_MAX_TOOL_CALLS = 100
-DEFAULT_MAX_TOOL_OUTPUT = 65536
 DEFAULT_MAX_CONTEXT_CHARS = 800_000
 
 VALID_EFFORTS = ("low", "medium", "high", "none")
-VALID_APPROVAL = ("ask", "deny", "allow")
-VALID_SHELL = ("auto", "cmd", "powershell", "bash")
-VALID_TOOLS = ("all", "readonly", "none")
 VALID_COLOR = ("auto", "always", "never")
 
 # Keys accepted in config.toml (top level and inside [profiles.NAME]).
@@ -45,14 +38,7 @@ CONFIG_KEYS = frozenset(
         "reasoning_effort",
         "max_tokens",
         "request_timeout",
-        "shell_timeout",
-        "max_steps",
-        "max_tool_calls",
-        "max_tool_output",
         "max_context_chars",
-        "approval",
-        "shell",
-        "tools",
         "color",
         "stream",
     }
@@ -87,20 +73,12 @@ class Config:
     reasoning_effort: Optional[str]
     max_tokens: int
     request_timeout: float
-    shell_timeout: float
-    max_steps: int
-    max_tool_calls: int
-    max_tool_output: int
     max_context_chars: int
-    approval: str
-    shell: str
-    tools: str
     color: str
     stream: bool
     print_mode: bool
     json_mode: bool
     jsonl_mode: bool
-    allow_outside: bool
     allow_insecure_http: bool
     session: Optional[str]
     continue_session: bool
@@ -222,14 +200,7 @@ def resolve_config(ns: Any) -> Config:
         "base_url": "base_url",
         "max_tokens": "max_tokens",
         "request_timeout": "request_timeout",
-        "shell_timeout": "shell_timeout",
-        "max_steps": "max_steps",
-        "max_tool_calls": "max_tool_calls",
-        "max_tool_output": "max_tool_output",
         "max_context_chars": "max_context_chars",
-        "approval": "approval",
-        "shell": "shell",
-        "tools": "tools",
         "color": "color",
     }
     for attr, key in cli_map.items():
@@ -240,10 +211,6 @@ def resolve_config(ns: Any) -> Config:
         settings["reasoning_effort"] = ns.effort
     if getattr(ns, "stream", None) is not None:
         settings["stream"] = ns.stream
-    if getattr(ns, "yes", None):
-        if getattr(ns, "approval", None) not in (None, "allow"):
-            raise UsageError("--yes conflicts with --approval " + str(ns.approval))
-        settings["approval"] = "allow"
 
     allow_insecure_http = bool(getattr(ns, "allow_insecure_http", None))
     base_url = validate_base_url(settings.get("base_url", DEFAULT_BASE_URL), allow_insecure_http)
@@ -281,28 +248,14 @@ def resolve_config(ns: Any) -> Config:
         request_timeout=_as_float(
             "request_timeout", settings.get("request_timeout", DEFAULT_REQUEST_TIMEOUT), 0.001, 86400
         ),
-        shell_timeout=_as_float(
-            "shell_timeout", settings.get("shell_timeout", DEFAULT_SHELL_TIMEOUT), 0.1, 3600
-        ),
-        max_steps=_as_int("max_steps", settings.get("max_steps", DEFAULT_MAX_STEPS), 1, 500),
-        max_tool_calls=_as_int(
-            "max_tool_calls", settings.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS), 1, 10000
-        ),
-        max_tool_output=_as_int(
-            "max_tool_output", settings.get("max_tool_output", DEFAULT_MAX_TOOL_OUTPUT), 64, 64_000_000
-        ),
         max_context_chars=_as_int(
             "max_context_chars", settings.get("max_context_chars", DEFAULT_MAX_CONTEXT_CHARS), 100, 100_000_000
         ),
-        approval=_as_choice("approval", settings.get("approval", "ask"), VALID_APPROVAL),
-        shell=_as_choice("shell", settings.get("shell", "auto"), VALID_SHELL),
-        tools=_as_choice("tools", settings.get("tools", "all"), VALID_TOOLS),
         color=_as_choice("color", settings.get("color", "auto"), VALID_COLOR),
         stream=_as_bool("stream", settings.get("stream", True)),
         print_mode=bool(getattr(ns, "print_mode", None)),
         json_mode=bool(getattr(ns, "json_mode", None)),
         jsonl_mode=bool(getattr(ns, "jsonl_mode", None)),
-        allow_outside=bool(getattr(ns, "allow_outside", None)),
         allow_insecure_http=allow_insecure_http,
         session=getattr(ns, "session", None),
         continue_session=bool(getattr(ns, "continue_session", None)),
