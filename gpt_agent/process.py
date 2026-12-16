@@ -25,13 +25,16 @@ class ShellSpec:
         if self.kind == "cmd":
             return [self.executable, "/d", "/s", "/c", command]
         if self.kind == "powershell":
+            # PowerShell turns a native command's non-zero exit code into 1 for the
+            # host process; forward $LASTEXITCODE explicitly so run_shell reports the
+            # real exit code. On its own line so a trailing "# comment" cannot eat it.
             return [
                 self.executable,
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                command,
+                command + "\nexit $LASTEXITCODE",
             ]
         if self.kind == "bash":
             return [self.executable, "-lc", command]

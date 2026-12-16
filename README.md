@@ -60,7 +60,7 @@ gpt-agent --version
 | 会话 | `--session NAME` 持久化、`--continue` 续聊；崩溃恢复不会重放未知状态的工具调用 |
 | Windows 适配 | UTF-8 控制台、Windows ANSI、cmd / PowerShell / Git Bash 可选、超时杀进程树、NUL `isatty` 怪癖处理 |
 | 健壮性 | 流式 tool_calls 分片拼装、严格参数校验、超长输出 head+tail 截断、循环检测、流式/响应字节上限 |
-| 测试 | 227 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
+| 测试 | 228 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
 
 ### 常用示例
 
@@ -159,7 +159,7 @@ REPL 里输入以 `/` 开头的命令：`/help`、`/exit`、`/quit`、`/clear`�
 **`run_shell` 没有沙箱**：
 
 - 用当前用户完整权限运行，能访问 workspace 之外的文件、网络和任何本用户有权限的资源；workspace 边界只约束文件工具。
-- 明确使用 `shell=False` 的固定 argv 调起解释器：`cmd /d /s /c`、`powershell -NoLogo -NoProfile -NonInteractive -Command` 或 `bash -lc`；`--shell auto` 在 Git Bash 里选 bash，否则 Windows 选 PowerShell（优先 pwsh）再退回 cmd，POSIX 选 bash/sh。
+- 明确使用 `shell=False` 的固定 argv 调起解释器：`cmd /d /s /c`、`powershell -NoLogo -NoProfile -NonInteractive -Command` 或 `bash -lc`；`--shell auto` 在 Git Bash 里选 bash，否则 Windows 选 PowerShell（优先 pwsh）再退回 cmd，POSIX 选 bash/sh。PowerShell 下会在用户命令之后再执行 `exit $LASTEXITCODE`，以保留被 PowerShell 宿主覆盖成 1 的子命令退出码。
 - 超时（默认 120s）：Windows 用 `taskkill /PID <pid> /T /F` 杀整棵进程树，POSIX 用 `killpg`。
 - 输出由两个线程持续排空到"头部 + 尾部"有界缓冲，避免管道死锁与内存爆炸。
 - 子进程环境变量里会移除 `MODELFLARE_API_KEY`。
@@ -334,7 +334,7 @@ gpt-agent/
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -t . -v      # 227 个测试，约 30 秒
+python -m unittest discover -s tests -t . -v      # 228 个测试，约 30–45 秒
 python -m compileall -q gpt_agent
 ```
 

@@ -23,7 +23,14 @@ class ShellSpecTests(unittest.TestCase):
         self.assertEqual(ShellSpec("cmd", "cmd.exe").argv("echo hi"), ["cmd.exe", "/d", "/s", "/c", "echo hi"])
         self.assertEqual(
             ShellSpec("powershell", "pwsh.exe").argv("echo hi"),
-            ["pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "echo hi"],
+            [
+                "pwsh.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "echo hi\nexit $LASTEXITCODE",
+            ],
         )
         self.assertEqual(ShellSpec("bash", "/bin/bash").argv("echo hi"), ["/bin/bash", "-lc", "echo hi"])
         self.assertEqual(ShellSpec("sh", "/bin/sh").argv("echo hi"), ["/bin/sh", "-c", "echo hi"])
@@ -86,7 +93,16 @@ class DecodeOutputTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "GBK console fallback is Windows-specific")
     def test_cp936_fallback_on_windows(self):
-        self.assertEqual(decode_output("中文输出".encode("gbk")), "中文输出")
+        import locale
+
+        raw = "中文输出".encode("gbk")
+        preferred = locale.getpreferredencoding(False).lower().replace("-", "")
+        if preferred in ("cp936", "gbk", "gb18030"):
+            self.assertEqual(decode_output(raw), "中文输出")
+        else:
+            # Non-Chinese Windows locales decode with their own ANSI code page first;
+            # just make sure arbitrary legacy bytes never crash the decoder.
+            self.assertIsInstance(decode_output(raw), str)
 
     def test_invalid_bytes_do_not_crash(self):
         self.assertIsInstance(decode_output(b"\xff\xfe\xfd"), str)
@@ -104,11 +120,11 @@ class RunShellTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cmd(self, command, timeout=20.0, max_output=65536):
+    def run_cmd(self, command, timeout=20.0, max_output=65536, shell=None):
         return run_shell(
             command,
             workspace_root=self.root,
-            shell=self.shell,
+            shell=shell or self.shell,
             timeout=timeout,
             max_output=max_output,
         )
@@ -132,6 +148,15 @@ class RunShellTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(result["stdout"].strip(), "ok")
         self.assertEqual(result["stderr"], "")
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell is Windows-only")
+    def test_powershell_preserves_native_exit_code(self):
+        spec = resolve_shell("powershell")
+        result = self.run_cmd(py_cmd("powershell", "import sys; sys.exit(3)"), shell=spec)
+        self.assertEqual(result["exit_code"], 3)
+        cmdlet = self.run_cmd("echo hi", shell=spec)
+        self.assertEqual(cmdlet["exit_code"], 0)
+        self.assertIn("hi", cmdlet["stdout"])
 
     def test_api_key_is_scrubbed_from_child_environment(self):
         with mock.patch.dict(os.environ, {"MODELFLARE_API_KEY": "secret-value"}):

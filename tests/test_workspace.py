@@ -36,7 +36,9 @@ class PathContainmentTests(WorkspaceTestBase):
     def test_relative_and_nested_paths_allowed(self):
         (self.root / "src").mkdir()
         self.assertEqual(self.ws.resolve("src").name, "src")
-        self.assertEqual(self.ws.resolve("src/../new.txt"), self.root / "new.txt")
+        # Compare against the resolved path: temp dirs can involve symlinks
+        # (/var -> /private/var on macOS) or 8.3 short names on Windows.
+        self.assertEqual(self.ws.resolve("src/../new.txt"), (self.root / "new.txt").resolve())
 
     def test_parent_escape_rejected(self):
         with self.assertRaises(WorkspaceError):
