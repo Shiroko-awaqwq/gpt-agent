@@ -94,6 +94,41 @@ REPL 里输入以 `/` 开头的命令：`/help`、`/exit`、`/quit`、`/clear`�
 
 ---
 
+## 工具归属：本地 / 交回主 agent
+
+每个工具调用有一个 owner：`local`（gpt-agent 自己执行）、`delegate`（交回驱动它的主 agent 执行）、`deny`（拒绝，也不出现在给模型的工具列表里）。
+
+| `--tools` 模式 | 只读工具 | 有副作用的工具 |
+|---|---|---|
+| `all`（默认，与旧版一致） | local | local（走审批） |
+| `readonly` | local | deny |
+| `none` | deny | deny |
+| `delegated` | local | delegate |
+| `delegate` | delegate | delegate |
+
+按工具名单独覆盖：`--tool-owner run_shell=delegate` 或 config.toml 里的 `[tool_owners]`（profile 里写 `[profiles.NAME.tool_owners]` 也行）。
+
+挂起时本轮以退出码 `7` 结束，`--jsonl` 最后一行是 `run.delegated`，里面每个 pending 调用带 `id`、`name`、`arguments_json`、`target`、`preview`（写文件是 unified diff，shell 是完整命令与 cwd）、`owner`、`reason` 和可选的 `validation_error`。主 agent 看到请求后可以原样执行、把命令里的占位符补全、返回脱敏/伪造的结果，或者返回 `{"ok": false, "error": {...}}` 拒绝；返回值就是模型收到的 `tool` 消息内容。
+
+两种交回结果的方式：
+
+```bash
+# 常驻：stdout 是事件流，stdin 吃 driver 消息
+gpt-agent --tools delegated --session s --drive "任务"
+#   {"type":"tool_results","results":{"c1": {"ok":true}}}
+#   {"type":"prompt","text":"下一轮"}
+#   {"type":"cancel"}
+
+# 一轮一进程
+gpt-agent --tools delegated --session s --jsonl "任务"      # 退出码 7 + run.delegated
+gpt-agent --tools delegated --session s --continue --drive --tool-results results.json
+```
+
+Python 调用方可以直接用 `gpt_agent.driver.AgentDriver`，它排空 stderr、按顺序读写、带超时，避免父子互相等。挂起的调用记在 session 的 `pending_tool_calls` 里：进程被关掉时记为 `state_unknown`，不重试；`--continue` 重启时会先重新发 `run.delegated` 等结果。细节见 [agent.md](agent.md)。
+
+输出协议新增事件 `tool.delegate`、`run.delegated`、`run.incomplete`、`run.cancelled`、`driver.error`；退出码新增 `7`（本轮以委托挂起结束）。
+
+
 ## 工具
 
 | 工具 | 只读 | 审批 | 行为要点 |
@@ -208,7 +243,7 @@ reasoning_effort = "low"
 gpt-agent --profile fast "解释这个报错"
 ```
 
-允许的键：`api_key` `base_url` `model` `reasoning_effort` `max_tokens` `request_timeout` `shell_timeout` `max_steps` `max_tool_calls` `max_tool_output` `max_context_chars` `approval` `shell` `tools` `color` `stream`；未知键会直接报错，避免拼写错误静默失效。
+允许的键：`api_key` `base_url` `model` `reasoning_effort` `max_tokens` `request_timeout` `shell_timeout` `max_steps` `max_tool_calls` `max_tool_output` `max_context_chars` `approval` `shell` `tools` `tool_owners` `color` `stream`；未知键会直接报错，避免拼写错误静默失效。
 
 环境变量：`MODELFLARE_API_KEY`、`MODELFLARE_BASE_URL`、`MODELFLARE_MODEL`、`GPT_AGENT_HOME`。
 

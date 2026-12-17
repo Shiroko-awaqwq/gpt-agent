@@ -190,6 +190,44 @@ class ConfigFileTests(ConfigTestBase):
         cfg = self.resolve("--config", other)
         self.assertEqual(cfg.model, "explicit-model")
 
+    def test_delegated_mode_and_tool_owners(self):
+        self.write_config(
+            'tools = "delegated"\n'
+            "[tool_owners]\n"
+            'read_file = "delegate"\n'
+            'run_shell = "delegate"\n'
+            "[profiles.locked]\n"
+            'tools = "none"\n'
+            "[profiles.locked.tool_owners]\n"
+            'list_dir = "local"\n'
+        )
+        cfg = self.resolve()
+        self.assertEqual(cfg.tools, "delegated")
+        self.assertEqual(cfg.tool_owners, {"read_file": "delegate", "run_shell": "delegate"})
+        # profile overlays both tools and owners
+        cfg = self.resolve("--profile", "locked")
+        self.assertEqual(cfg.tools, "none")
+        self.assertEqual(cfg.tool_owners["list_dir"], "local")
+
+        cfg = self.resolve("--tool-owner", "write_file=delegate", "--tools", "all")
+        self.assertEqual(cfg.tools, "all")
+        self.assertEqual(cfg.tool_owners["write_file"], "delegate")
+
+        with self.assertRaises(UsageError) as ctx:
+            self.resolve("--tool-owner", "write_file=lol")
+        self.assertIn("owner", ctx.exception.message)
+        with self.assertRaises(UsageError):
+            self.resolve("--tool-owner", "write_file")
+
+        self.write_config('[tool_owners]\nwrite_file = "lol"\n')
+        with self.assertRaises(UsageError):
+            self.resolve()
+
+    def test_drive_flag(self):
+        cfg = self.resolve("--drive")
+        self.assertTrue(cfg.drive)
+        self.assertFalse(self.resolve().drive)
+
 
 if __name__ == "__main__":
     unittest.main()
