@@ -26,6 +26,10 @@
 
 `delegated` 就是主场景：`list_dir` / `read_file` / `search_text` 在 workspace 内只读执行，`write_file` / `edit_file` / `run_shell` 全部回流主 agent。
 
+### 自定义（只在主 agent 一侧的）工具
+
+`--custom-tools tools.json` / `custom_tools = "tools.json"` 可以注入**没有本地执行器**的工具：JSON 数组，每项 `{name, description, parameters, read_only?}`，名字不能与内置工具冲突。它们在注册表里 `handler=None`，owner 固定为 `delegate`（覆盖成 `deny` 可关掉，改成 `local` 会报配置错误），和内置工具一起出现在给模型的 schema 里，校验规则完全相同。
+
 ### 单工具覆盖
 
 ```bash

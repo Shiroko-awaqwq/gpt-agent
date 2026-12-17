@@ -580,6 +580,16 @@ class Agent:
                 self._append({"role": "tool", "tool_call_id": call.id, "content": result.content})
                 self._save()
                 continue
+            if spec.handler is None:
+                result = self.registry._finish(
+                    call, started, target, preview, self.emit, False,
+                    error_code="no_local_executor",
+                    error_message=f"tool {call.name!r} has no local executor",
+                )
+                self._record_outcome(result, tool_errors, tool_denials)
+                self._append({"role": "tool", "tool_call_id": call.id, "content": result.content})
+                self._save()
+                continue
             try:
                 result = self.registry.execute_validated(
                     call, spec, args_obj or {}, preview, target, started, self.approval, self.emit

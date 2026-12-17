@@ -806,5 +806,41 @@ class ReplDelegationTests(unittest.TestCase):
         tool_msg = next(m for m in agent.messages if m.get("role") == "tool")
         self.assertEqual(json.loads(tool_msg["content"]), {"ok": True})
 
+
+
+class CustomToolsCliTests(CliTestBase):
+    def test_custom_tools_file_delegates_unknown_tool(self):
+        spec = [
+            {
+                "name": "ask_oracle",
+                "description": "Ask the oracle.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"question": {"type": "string"}},
+                    "required": ["question"],
+                },
+            }
+        ]
+        path = self.root / "tools.json"
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        self.server.script(tool_completion([("c1", "ask_oracle", '{"question":"hi"}')]))
+        proc = self.run_cli(
+            ["--tools", "delegated", "--custom-tools", str(path), "--jsonl", "ask"]
+        )
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        delegated = next(e for e in events if e["type"] == "run.delegated")
+        self.assertEqual(delegated["pending_tool_calls"][0]["name"], "ask_oracle")
+        schemas = self.server.requests[0]["body"]["tools"]
+        self.assertIn("ask_oracle", [s["function"]["name"] for s in schemas])
+
+    def test_bad_custom_tools_file_is_usage_error(self):
+        path = self.root / "bad.json"
+        path.write_text("{}", encoding="utf-8")
+        proc = self.run_cli(["--custom-tools", str(path), "hi"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("list of tool definitions", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

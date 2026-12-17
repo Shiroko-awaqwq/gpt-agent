@@ -55,6 +55,7 @@ CONFIG_KEYS = frozenset(
         "shell",
         "tools",
         "tool_owners",
+        "custom_tools",
         "color",
         "stream",
     }
@@ -98,6 +99,7 @@ class Config:
     shell: str
     tools: str
     tool_owners: dict[str, str]
+    custom_tools_file: Optional[str]
     drive: bool
     tool_results: Optional[str]
     color: str
@@ -220,6 +222,7 @@ def resolve_config(ns: Any) -> Config:
 
     settings: dict[str, Any] = {k: table[k] for k in CONFIG_KEYS if k in table}
     owners: dict[str, str] = {}
+    custom_file = table.get("custom_tools")
     raw_owners = table.get("tool_owners")
     if raw_owners is not None:
         owners.update(_validate_tool_owners(raw_owners, str(config_path)))
@@ -236,6 +239,8 @@ def resolve_config(ns: Any) -> Config:
         profile_owners = profile_table.get("tool_owners")
         if profile_owners is not None:
             owners.update(_validate_tool_owners(profile_owners, f"profile {profile_name!r}"))
+        if "custom_tools" in profile_table:
+            custom_file = profile_table["custom_tools"]
 
     env = os.environ
     if env.get("MODELFLARE_API_KEY"):
@@ -268,6 +273,10 @@ def resolve_config(ns: Any) -> Config:
         settings["reasoning_effort"] = ns.effort
     if getattr(ns, "stream", None) is not None:
         settings["stream"] = ns.stream
+    if getattr(ns, "custom_tools", None) is not None:
+        custom_file = ns.custom_tools
+    if custom_file is not None and not isinstance(custom_file, str):
+        raise UsageError("custom_tools must be a path string")
     if getattr(ns, "yes", None):
         if getattr(ns, "approval", None) not in (None, "allow"):
             raise UsageError("--yes conflicts with --approval " + str(ns.approval))
@@ -335,6 +344,7 @@ def resolve_config(ns: Any) -> Config:
         shell=_as_choice("shell", settings.get("shell", "auto"), VALID_SHELL),
         tools=_as_choice("tools", settings.get("tools", "all"), VALID_TOOLS),
         tool_owners=owners,
+        custom_tools_file=custom_file,
         drive=bool(getattr(ns, "drive", None)),
         tool_results=getattr(ns, "tool_results", None),
         color=_as_choice("color", settings.get("color", "auto"), VALID_COLOR),

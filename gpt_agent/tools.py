@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 
 from . import process
 from .approval import ApprovalPolicy, ApprovalRequest
-from .models import AgentError, ToolCall, ToolResult, UserQuit
+from .models import AgentError, ToolCall, ToolResult, UsageError, UserQuit
 from .protocol import strict_json_loads
 from .toolpolicy import ToolPolicy, ToolRouting
 from .workspace import Workspace, trim_utf8
@@ -32,7 +32,7 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]
     read_only: bool
-    handler: Callable[[dict[str, Any], ToolContext, bool], dict[str, Any]]
+    handler: Optional[Callable[[dict[str, Any], ToolContext, bool], dict[str, Any]]]
 
 
 # --------------------------------------------------------------------- validation
@@ -400,6 +400,51 @@ def _summarize(name: str, payload: dict[str, Any]) -> str:
     return ""
 
 
+
+# ------------------------------------------------------------ custom tool specs
+def load_tool_specs(raw: Any, source: str) -> dict[str, ToolSpec]:
+    """Load custom (delegated-only) tool definitions from a list of dicts."""
+    if not isinstance(raw, list):
+        raise UsageError(f"{source} must be a list of tool definitions")
+    out: dict[str, ToolSpec] = {}
+    for index, item in enumerate(raw):
+        where = f"{source}[{index}]"
+        if not isinstance(item, dict):
+            raise UsageError(f"{where} must be an object")
+        allowed = {"name", "description", "parameters", "read_only"}
+        unknown = sorted(k for k in item if k not in allowed)
+        if unknown:
+            raise UsageError(
+                f"unknown key(s) in {where}: {', '.join(unknown)} "
+                f"(allowed: {', '.join(sorted(allowed))})"
+            )
+        name = item.get("name")
+        if not isinstance(name, str) or not name or len(name) > 64:
+            raise UsageError(f"{where}.name must be a 1-64 character string")
+        if name in ALL_TOOL_NAMES:
+            raise UsageError(f"{where}.name {name!r} collides with a built-in tool")
+        description = item.get("description")
+        if not isinstance(description, str) or not description.strip():
+            raise UsageError(f"{where}.description must be a non-empty string")
+        parameters = item.get("parameters")
+        if parameters is None:
+            parameters = {"type": "object", "properties": {}, "additionalProperties": False}
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            raise UsageError(f"{where}.parameters must be a JSON schema object with type=object")
+        read_only = item.get("read_only", False)
+        if not isinstance(read_only, bool):
+            raise UsageError(f"{where}.read_only must be true or false")
+        if name in out:
+            raise UsageError(f"duplicate custom tool {name!r} in {source}")
+        out[name] = ToolSpec(
+            name=name,
+            description=description,
+            parameters=parameters,
+            read_only=read_only,
+            handler=None,
+        )
+    return out
+
 class ToolRegistry:
     def __init__(
         self,
@@ -407,10 +452,16 @@ class ToolRegistry:
         *,
         tools_mode: str = "all",
         policy: Optional["ToolPolicy"] = None,
+        extra_specs: Optional[dict[str, ToolSpec]] = None,
     ) -> None:
         self.context = context
         self.tools_mode = tools_mode
         full = _build_specs(context)
+        custom = dict(extra_specs or {})
+        for name in custom:
+            if name in full:
+                raise ValueError(f"custom tool {name!r} collides with a built-in tool")
+        full.update(custom)
         self.all_specs: dict[str, ToolSpec] = full
         if policy is None:
             policy = ToolPolicy(
@@ -421,6 +472,11 @@ class ToolRegistry:
             merged = {n: spec.read_only for n, spec in full.items()}
             merged.update(policy.read_only)
             policy.read_only = merged
+        # A custom spec with handler=None has no local executor: it can only be
+        # delegated (or denied), never run here.
+        delegate_only = {name for name, spec in custom.items() if spec.handler is None}
+        if delegate_only:
+            policy.merge_delegate_only(delegate_only)
         self.policy = policy
         # Tools whose routed owner is "deny" are not advertised to the model at
         # all; delegated and local tools are both advertised normally.
@@ -654,4 +710,10 @@ class ToolRegistry:
         if spec is None or error[0]:
             code, message = error if error[0] else ("unknown_tool", "unknown tool")
             return self._finish(call, started, target, preview, emit, False, error_code=code, error_message=message)
+        if spec.handler is None:
+            return self._finish(
+                call, started, target, preview, emit, False,
+                error_code="no_local_executor",
+                error_message=f"tool {call.name!r} has no local executor",
+            )
         return self.execute_validated(call, spec, args_obj or {}, preview, target, started, approval, emit)

@@ -66,6 +66,7 @@ class ToolPolicy:
         *,
         overrides: Optional[dict[str, str]] = None,
         read_only_resolver: Optional[dict[str, bool]] = None,
+        delegate_only: Optional[set[str]] = None,
     ) -> None:
         if mode not in VALID_TOOL_MODES:
             raise UsageError(
@@ -80,6 +81,14 @@ class ToolPolicy:
                 )
             self.overrides[name] = owner
         self.read_only: dict[str, bool] = dict(read_only_resolver or {})
+        # Tools with no local executor (custom tools injected by the main agent):
+        # they can only be delegated or denied, never run locally.
+        self.delegate_only: set[str] = set(delegate_only or ())
+        for name in self.delegate_only:
+            if self.overrides.get(name) == "local":
+                raise UsageError(
+                    f"tool {name!r} has no local executor; its owner cannot be 'local'"
+                )
 
     # ------------------------------------------------------------------ queries
     def is_read_only(self, name: str) -> bool:
@@ -91,6 +100,8 @@ class ToolPolicy:
             return ToolRouting(owner, f"config override tools.{name}")
         if self.mode == "none":
             return ToolRouting("deny", "tools mode 'none'")
+        if name in self.delegate_only:
+            return ToolRouting("delegate", "custom tool without local executor")
         if self.mode == "delegate":
             return ToolRouting("delegate", "tools mode 'delegate'")
         if self.mode == "readonly" and not self.is_read_only(name):
@@ -105,5 +116,18 @@ class ToolPolicy:
         """Owner for display purposes (same as route().owner)."""
         return self.route(name).owner
 
+    def merge_delegate_only(self, names: set[str]) -> None:
+        """Add delegate-only names after construction (registry knows the specs)."""
+        for name in names:
+            if self.overrides.get(name) == "local":
+                raise UsageError(
+                    f"tool {name!r} has no local executor; its owner cannot be 'local'"
+                )
+        self.delegate_only.update(names)
+
     def describe(self) -> dict[str, Any]:
-        return {"mode": self.mode, "overrides": dict(self.overrides)}
+        return {
+            "mode": self.mode,
+            "overrides": dict(self.overrides),
+            "delegate_only": sorted(self.delegate_only),
+        }

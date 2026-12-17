@@ -37,7 +37,7 @@ from .delegation import (
 from .render import Palette, Renderer, color_enabled, stream_is_tty
 from .session import SessionStore, new_state
 from .toolpolicy import ToolPolicy
-from .tools import ToolContext, ToolRegistry
+from .tools import ToolContext, ToolRegistry, load_tool_specs
 from .workspace import Workspace
 
 STDIN_LIMIT = 4 * 1024 * 1024
@@ -193,6 +193,10 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--custom-tools", dest="custom_tools", metavar="PATH", default=None,
+        help="JSON file defining extra tools that can only be delegated to the main agent.",
+    )
+    parser.add_argument(
         "--tool-owner", dest="tool_owner", action="append", default=None, metavar="NAME=OWNER",
         help="Per-tool owner override: local, delegate or deny (repeatable).",
     )
@@ -330,7 +334,8 @@ def build_system_prompt(
         f"- Workspace root: {ws.root}\n"
         f"- Shell for run_shell: {shell_spec.describe()}\n"
         f"- Enabled tools: {tools_line}\n"
-        f"- Delegated tools (calls are handed to the main agent, not executed here): {delegated_line}\n\n"
+        f"- Delegated tools (calls are handed to the main agent, not executed here): {delegated_line}\n"
+        "- Some tools only exist on the main agent's side and can never run here.\n\n"
         "Working rules:\n"
         "- File tools are restricted to paths inside the workspace root unless the user explicitly allowed outside access.\n"
         "- run_shell runs commands with the current user's full permissions and is not sandboxed. "
@@ -813,6 +818,18 @@ def _repl_loop(
 
 
 # --------------------------------------------------------------------------- main
+def _load_custom_tools(path_str: str) -> Any:
+    path = Path(path_str).expanduser()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"cannot read --custom-tools {path_str!r}: {exc}") from None
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise UsageError(f"--custom-tools {path_str!r} is not valid JSON: {exc}") from None
+
+
 def _load_tool_results(path_str: str) -> dict[str, Any]:
     path = Path(path_str).expanduser()
     try:
@@ -902,7 +919,13 @@ def _main(argv: Optional[list[str]]) -> int:
         shell_timeout=cfg.shell_timeout,
     )
     policy = ToolPolicy(cfg.tools, overrides=cfg.tool_owners)
-    registry = ToolRegistry(context, tools_mode=cfg.tools, policy=policy)
+    custom_specs = None
+    if cfg.custom_tools_file:
+        custom_raw = _load_custom_tools(cfg.custom_tools_file)
+        custom_specs = load_tool_specs(custom_raw, cfg.custom_tools_file)
+    registry = ToolRegistry(
+        context, tools_mode=cfg.tools, policy=policy, extra_specs=custom_specs
+    )
 
     agent, renderer, store, state, session_name = _build_agent(
         cfg, ws, shell_spec, registry, client
