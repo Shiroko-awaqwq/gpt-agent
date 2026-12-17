@@ -1,10 +1,10 @@
 """Terminal and machine renderers for agent events.
 
 Output contract:
-- ``text``  : assistant text streams to stdout; notices go to stderr.
-- ``print`` : only the final answer is written to stdout; notices go to stderr.
+- ``text``  : assistant text streams to stdout; tool activity goes to stderr.
+- ``print`` : only the final answer is written to stdout; tool activity to stderr.
 - ``json``  : one JSON object on stdout at the end; nothing else on stdout.
-- ``jsonl`` : every agent event as one JSON line on stdout.
+- ``jsonl`` : every agent event as one JSON line on stdout (approval prompts on stderr).
 """
 
 from __future__ import annotations
@@ -12,7 +12,31 @@ from __future__ import annotations
 import json
 import os
 import sys
+import unicodedata
 from typing import Any, Optional, TextIO
+
+
+def sanitize_terminal(text: str) -> str:
+    """Escape control characters so untrusted text cannot spoof the terminal.
+
+    Model-generated commands, diffs, paths and error messages are shown in the
+    approval prompt and tool log; raw ESC/CR/C1/bidi characters there could
+    rewrite the screen or disguise what is being approved. Newlines and tabs
+    are kept; everything else control-like is rendered visibly.
+    """
+    out: list[str] = []
+    for ch in text:
+        if ch == "\n" or ch == "\t":
+            out.append(ch)
+            continue
+        code = ord(ch)
+        if code < 32 or code == 127 or 0x80 <= code <= 0x9F:
+            out.append(f"\\x{code:02x}")
+        elif unicodedata.category(ch) == "Cf":
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class Palette:
@@ -29,6 +53,18 @@ class Palette:
 
     def dim(self, text: str) -> str:
         return self._wrap(text, "2")
+
+    def red(self, text: str) -> str:
+        return self._wrap(text, "31")
+
+    def green(self, text: str) -> str:
+        return self._wrap(text, "32")
+
+    def yellow(self, text: str) -> str:
+        return self._wrap(text, "33")
+
+    def cyan(self, text: str) -> str:
+        return self._wrap(text, "36")
 
 
 def stream_is_tty(stream: Any) -> bool:
@@ -73,6 +109,43 @@ def color_enabled(stream: Any, setting: str) -> bool:
     return stream_is_tty(stream)
 
 
+def format_preview(preview: Optional[dict[str, Any]], target: str, pal: Palette) -> str:
+    """Human-readable block shown before an approval prompt (ends with newline)."""
+    preview = preview or {}
+    kind = preview.get("kind")
+    lines: list[str] = []
+    if kind == "file_change":
+        action = "create" if preview.get("new_file") else "modify"
+        stats = f"+{preview.get('added', 0)} -{preview.get('removed', 0)}"
+        extra = ""
+        if "replacements" in preview:
+            extra = f", {preview.get('replacements')} replacement(s)"
+        lines.append(
+            f"File: {sanitize_terminal(str(preview.get('path', target)))} "
+            f"({action}{extra}, {stats}, {preview.get('bytes', 0)} bytes)"
+        )
+        for line in str(preview.get("diff") or "").split("\n"):
+            line = sanitize_terminal(line)
+            if line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
+                lines.append(pal.cyan(line))
+            elif line.startswith("+"):
+                lines.append(pal.green(line))
+            elif line.startswith("-"):
+                lines.append(pal.red(line))
+            else:
+                lines.append(line)
+    elif kind == "shell":
+        lines.append(f"Shell: {sanitize_terminal(str(preview.get('shell', '?')))}")
+        lines.append(f"CWD: {sanitize_terminal(str(preview.get('cwd', '?')))}")
+        lines.append("Command:")
+        for line in sanitize_terminal(str(preview.get("command", ""))).split("\n"):
+            lines.append("  " + line)
+        lines.append(f"Timeout: {preview.get('timeout', '?')}s")
+    else:
+        lines.append(f"Tool: {sanitize_terminal(target or '?')}")
+    return "\n".join(lines) + "\n"
+
+
 class Renderer:
     def __init__(
         self,
@@ -114,6 +187,7 @@ class Renderer:
             self._mid_line = False
 
     def _render_human(self, event_type: Any, event: dict[str, Any]) -> None:
+        pal = self._err_pal
         if event_type == "model.request":
             self._turn_streamed = False
         elif event_type == "model.delta":
@@ -134,9 +208,46 @@ class Renderer:
                     self._mid_line = not content.endswith("\n")
                     self._printed_any = True
             self._turn_streamed = False
+        elif event_type == "tool.call":
+            if self.mode == "text":
+                self._newline_if_mid()
+            name = sanitize_terminal(str(event.get("name") or ""))
+            target = sanitize_terminal(str(event.get("target") or ""))
+            preview = event.get("preview") or {}
+            suffix = ""
+            if preview.get("kind") == "file_change":
+                suffix = pal.dim(f" (+{preview.get('added', 0)} -{preview.get('removed', 0)})")
+            line = f"{pal.cyan('→')} {pal.bold(name)}"
+            if target:
+                line += f" {target}"
+            self.err.write(line + suffix + "\n")
+            self.err.flush()
+        elif event_type == "tool.approval":
+            decision = event.get("decision")
+            if decision in ("deny", "quit"):
+                self.err.write(pal.red("  denied") + "\n")
+            elif decision == "always":
+                if event.get("scope") == "command":
+                    note = "  allowed for this exact command in this run"
+                else:
+                    note = f"  allowed for every {event.get('name')} call in this run"
+                self.err.write(pal.dim(note) + "\n")
+            self.err.flush()
+        elif event_type == "tool.result":
+            if event.get("ok"):
+                summary = sanitize_terminal(str(event.get("summary") or ""))
+                duration = event.get("duration_ms", 0)
+                extra = f" — {summary}" if summary else ""
+                self.err.write(f"  {pal.green('✓')} {pal.dim(f'{duration} ms')}{extra}\n")
+            else:
+                code = sanitize_terminal(str(event.get("error_code") or "error"))
+                message_lines = sanitize_terminal(str(event.get("error_message") or "")).splitlines()
+                hint = f": {message_lines[0][:200]}" if message_lines and message_lines[0] else ""
+                self.err.write(f"  {pal.red('✗')} {pal.red(code)}{pal.dim(hint)}\n")
+            self.err.flush()
         elif event_type == "context.trimmed":
             dropped = event.get("dropped_messages", 0)
-            self.err.write(self._err_pal.dim(f"(context trimmed: dropped {dropped} earlier message(s))") + "\n")
+            self.err.write(pal.dim(f"(context trimmed: dropped {dropped} earlier message(s))") + "\n")
             self.err.flush()
 
     # ------------------------------------------------------------------ finish

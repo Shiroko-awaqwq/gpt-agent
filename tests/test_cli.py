@@ -10,9 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from gpt_agent.agent import Agent, AgentOptions
+from gpt_agent.approval import ApprovalPolicy
 from gpt_agent.cli import _repl_loop
 from gpt_agent.client import OpenAIClient
+from gpt_agent.process import resolve_shell
 from gpt_agent.render import Renderer
+from gpt_agent.tools import ToolContext, ToolRegistry
+from gpt_agent.workspace import Workspace
 from tests.mock_server import MockServer, Reply, text_completion, tool_completion
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -82,25 +86,30 @@ class CliTestBase(unittest.TestCase):
 
 
 class OutputModeTests(CliTestBase):
-    def test_print_mode_prints_only_final_answer(self):
+    def test_print_mode_runs_tools_and_prints_only_final_answer(self):
+        self.write_file("note.txt", "hello file\n")
         self.server.script(
-            text_completion("intermediate", finish_reason="length"),
+            tool_completion([("c1", "read_file", '{"path":"note.txt"}')], content="Let me read it."),
+            text_completion("The file says hello."),
         )
-        proc = self.run_cli(["--print", "say hi"])
-        self.assertEqual(proc.returncode, 6, proc.stderr)
-        self.assertEqual(proc.stdout, "intermediate\n")
-
-    def test_print_mode_with_completed_answer(self):
-        self.server.script(text_completion("The answer."))
-        proc = self.run_cli(["--print", "say hi"])
+        proc = self.run_cli(["--print", "--yes", "read note.txt and summarize"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, "The answer.\n")
+        self.assertEqual(proc.stdout, "The file says hello.\n")
+        self.assertIn("read_file", proc.stderr)
+        self.assertIn("→", proc.stderr)
+        self.assertIn("✓", proc.stderr)
+        self.assertNotIn("Let me read it.", proc.stdout)
 
-    def test_default_text_mode_streams_answer(self):
-        self.server.script(text_completion("Final answer."))
-        proc = self.run_cli(["say hi"])
+    def test_default_text_mode_streams_and_logs_tools(self):
+        self.server.script(
+            tool_completion([("c1", "list_dir", "{}")], content="Thinking..."),
+            text_completion("Final answer."),
+        )
+        proc = self.run_cli(["--yes", "list files"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.strip(), "Final answer.")
+        self.assertIn("Thinking...", proc.stdout)
+        self.assertIn("Final answer.", proc.stdout)
+        self.assertIn("list_dir", proc.stderr)
 
     def test_no_stream_text_mode_still_prints_answer(self):
         self.server.script(text_completion("plain answer"))
@@ -119,6 +128,7 @@ class OutputModeTests(CliTestBase):
         self.assertEqual(payload["status"], "completed")
         self.assertEqual(payload["answer"], "json answer")
         self.assertEqual(payload["steps"], 1)
+        self.assertEqual(payload["tool_calls"], 0)
         self.assertEqual(payload["usage"]["total_tokens"], 3)
         self.assertEqual(payload["model"], "mock-model")
         self.assertEqual(payload["workspace"], str(self.workspace.resolve()))
@@ -126,29 +136,37 @@ class OutputModeTests(CliTestBase):
         self.assertEqual(payload["exit_code"], 0)
 
     def test_jsonl_mode_emits_event_stream(self):
-        self.server.script(text_completion("done"))
-        proc = self.run_cli(["--jsonl", "hello"])
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"j.txt","content":"x"}')]),
+            text_completion("done"),
+        )
+        proc = self.run_cli(["--jsonl", "--yes", "write j.txt"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         types = [e["type"] for e in events]
         self.assertEqual(types[0], "run.started")
         self.assertEqual(types[-1], "run.completed")
-        for required in ("model.request", "model.turn"):
+        for required in ("model.request", "model.turn", "tool.call", "tool.approval", "tool.result"):
             self.assertIn(required, types)
         final = events[-1]
         self.assertEqual(final["status"], "completed")
         self.assertEqual(final["answer"], "done")
-        self.assertEqual(final["steps"], 1)
+        self.assertEqual(final["steps"], 2)
+        self.assertEqual(final["tool_calls"], 1)
+        tool_call = next(e for e in events if e["type"] == "tool.call")
+        self.assertEqual(tool_call["name"], "write_file")
+        self.assertEqual(tool_call["preview"]["kind"], "file_change")
+        self.assertTrue((self.workspace / "j.txt").exists())
 
 
 class InputTests(CliTestBase):
-    def test_piped_stdin_is_used_as_prompt(self):
-        self.server.script(text_completion("ok"))
-        proc = self.run_cli(["--print"], input_text="from stdin\n")
+    def test_stdin_becomes_prompt(self):
+        self.server.script(text_completion("got it"))
+        proc = self.run_cli(["--print"], input_text="explain this please\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.server.requests[0]["body"]["messages"][-1]["content"], "from stdin")
+        self.assertEqual(self.server.requests[0]["body"]["messages"][-1]["content"], "explain this please")
 
-    def test_stdin_and_positional_are_combined(self):
+    def test_positional_prompt_and_stdin_are_combined(self):
         self.server.script(text_completion("ok"))
         proc = self.run_cli(["--print", "prefix question"], input_text="piped detail\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -198,6 +216,48 @@ class InputTests(CliTestBase):
         self.assertIn("EXTRA RULE", system)
 
 
+class ApprovalAndToolsModeTests(CliTestBase):
+    def test_readonly_mode_blocks_write_tool(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"x.txt","content":"x"}')]),
+            text_completion("ok"),
+        )
+        proc = self.run_cli(["--tools", "readonly", "--yes", "--json", "write"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.workspace / "x.txt").exists())
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["tool_errors"][0]["code"], "tool_not_allowed")
+        second = self.server.requests[1]["body"]["messages"][-1]
+        self.assertEqual(second["role"], "tool")
+        self.assertEqual(json.loads(second["content"])["error"]["code"], "tool_not_allowed")
+
+    def test_approval_deny_blocks_file_write(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"denied.txt","content":"x"}')]),
+            text_completion("denied, giving up"),
+        )
+        proc = self.run_cli(["--approval", "deny", "--json", "write a file"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.workspace / "denied.txt").exists())
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["tool_denials"][0]["code"], "approval_denied")
+
+    def test_yes_allows_shell_and_edit(self):
+        self.write_file("a.txt", "hello world\n")
+        self.server.script(
+            tool_completion([("c1", "edit_file", '{"path":"a.txt","old_text":"world","new_text":"agent"}')]),
+            tool_completion([("c2", "run_shell", '{"command":"echo shell-ran"}')]),
+            text_completion("both done"),
+        )
+        proc = self.run_cli(["--yes", "--print", "edit and run"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.workspace / "a.txt").read_text(encoding="utf-8"), "hello agent\n")
+        tools = [m for m in self.server.requests[2]["body"]["messages"] if m["role"] == "tool"]
+        shell_payload = json.loads(tools[1]["content"])
+        self.assertIn("shell-ran", shell_payload["stdout"])
+
+
 class ExitCodeTests(CliTestBase):
     def test_usage_errors_exit_2(self):
         proc = self.run_cli(["--json", "--jsonl", "hi"])
@@ -211,6 +271,9 @@ class ExitCodeTests(CliTestBase):
         proc = self.run_cli(["--print"])
         self.assertEqual(proc.returncode, 2)
         self.assertIn("no prompt given", proc.stderr)
+
+        proc = self.run_cli(["--max-steps", "0", "hi"])
+        self.assertEqual(proc.returncode, 2)
 
         proc = self.run_cli(["--print", "hi"], env_extra={"MODELFLARE_BASE_URL": "http://example.com/v1"})
         self.assertEqual(proc.returncode, 2)
@@ -230,18 +293,18 @@ class ExitCodeTests(CliTestBase):
         self.assertEqual(proc.returncode, 4)
         self.assertIn("protocol_error", proc.stderr)
 
-    def test_tool_calls_are_protocol_error_exit_4(self):
-        self.server.script(tool_completion([("c1", "list_dir", "{}")]))
-        proc = self.run_cli(["--print", "hi"])
-        self.assertEqual(proc.returncode, 4)
-        self.assertIn("protocol_error", proc.stderr)
-
     def test_incomplete_length_exit_6(self):
         self.server.script(text_completion("partial answer", finish_reason="length"))
         proc = self.run_cli(["--print", "write something long"])
         self.assertEqual(proc.returncode, 6)
         self.assertEqual(proc.stdout, "partial answer\n")
         self.assertIn("incomplete (length)", proc.stderr)
+
+    def test_max_steps_exit_6(self):
+        self.server.script(tool_completion([("c1", "list_dir", "{}")]))
+        proc = self.run_cli(["--print", "--max-steps", "1", "loop"])
+        self.assertEqual(proc.returncode, 6)
+        self.assertIn("incomplete (max_steps)", proc.stderr)
 
     def test_json_mode_reports_error_object(self):
         self.server.script(Reply.json(401, {"error": {"message": "bad key"}}))
@@ -331,7 +394,7 @@ class SessionCliTests(CliTestBase):
         }
         (sessions / "crash.json").write_text(json.dumps(crash_state), encoding="utf-8")
         self.server.script(text_completion("recovered"))
-        proc = self.run_cli(["--continue", "--print", "continue"])
+        proc = self.run_cli(["--continue", "--print", "--yes", "continue"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("recovered interrupted session", proc.stderr)
         sent = self.server.requests[0]["body"]["messages"]
@@ -340,31 +403,61 @@ class SessionCliTests(CliTestBase):
         self.assertEqual(tool_messages[0]["tool_call_id"], "c1")
         payload = json.loads(tool_messages[0]["content"])
         self.assertEqual(payload["error"]["code"], "state_unknown")
+        # The interrupted write_file was NOT re-executed.
         self.assertFalse((self.workspace / "out.txt").exists())
         repaired = json.loads((sessions / "crash.json").read_text(encoding="utf-8"))
         self.assertTrue(any("state_unknown" in str(m.get("content")) for m in repaired["messages"]))
+        # Reloading is stable: no repeat recovery notice.
         self.server.script(text_completion("ok"))
         proc2 = self.run_cli(["--continue", "--print", "again"])
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertNotIn("recovered interrupted session", proc2.stderr)
 
+    def test_session_persists_tool_exchange_and_resume_is_valid(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"out.txt","content":"data"}')]),
+            text_completion("wrote it"),
+            text_completion("done again"),
+        )
+        proc = self.run_cli(["--session", "s", "--print", "--yes", "write out.txt"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.workspace / "out.txt").read_text(encoding="utf-8"), "data")
+
+        proc2 = self.run_cli(["--continue", "--print", "read it back"])
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        sent = self.server.requests[2]["body"]["messages"]
+        self.assertEqual(
+            [m["role"] for m in sent],
+            ["system", "user", "assistant", "tool", "assistant", "user"],
+        )
+        self.assertEqual(sent[2]["tool_calls"][0]["id"], "c1")
+        self.assertEqual(sent[3]["tool_call_id"], "c1")
+        state = json.loads((self.sessions_dir() / "s.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(state["messages"]), 6)
+
 
 class ReplTests(CliTestBase):
     def test_repl_loop_handles_commands_and_tasks(self):
         self.server.script(text_completion("repl answer"))
+        ws = Workspace(self.workspace)
+        shell = resolve_shell("auto")
+        ctx = ToolContext(workspace=ws, shell=shell, max_output=65536, shell_timeout=5)
+        registry = ToolRegistry(ctx)
         client = OpenAIClient(self.server.url, "k", "mock-model", request_timeout=10, max_retries=0)
         out = io.StringIO()
         err = io.StringIO()
         renderer = Renderer("text", out=out, err=err, color="never")
         agent = Agent(
             client,
+            registry,
+            ApprovalPolicy("allow"),
             system_prompt="SYS",
             options=AgentOptions(stream=False),
             emit=renderer.emit,
         )
-        cfg = SimpleNamespace(color="never", stream=False, model="mock-model")
+        cfg = SimpleNamespace(color="never", approval="allow", tools="all", stream=False, model="mock-model")
         stdin = io.StringIO("/help\n/model other-model\n/effort low\nhello there\n/clear\n/exit\n")
-        code = _repl_loop(agent, renderer, cfg, self.workspace, None, stdin=stdin, err=err)
+        code = _repl_loop(agent, renderer, cfg, ws, None, stdin=stdin, err=err)
         self.assertEqual(code, 0)
         self.assertIn("repl answer", out.getvalue())
         err_text = err.getvalue()

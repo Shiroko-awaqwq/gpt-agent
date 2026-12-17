@@ -1,0 +1,583 @@
+"""Tool schemas, argument validation, approval gating and execution."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from . import process
+from .approval import ApprovalPolicy, ApprovalRequest
+from .models import AgentError, ToolCall, ToolResult, UserQuit
+from .protocol import strict_json_loads
+from .workspace import Workspace, trim_utf8
+
+MAX_ARGUMENT_BYTES = 64 * 1024
+ALL_TOOL_NAMES = ("list_dir", "read_file", "write_file", "edit_file", "search_text", "run_shell")
+
+
+@dataclass
+class ToolContext:
+    workspace: Workspace
+    shell: process.ShellSpec
+    max_output: int
+    shell_timeout: float
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    read_only: bool
+    handler: Callable[[dict[str, Any], ToolContext, bool], dict[str, Any]]
+
+
+# --------------------------------------------------------------------- validation
+def validate_value(schema: dict[str, Any], value: Any, where: str = "arguments") -> list[str]:
+    """Validate against the tiny JSON-schema subset used by the tool definitions."""
+    errors: list[str] = []
+    expected = schema.get("type", "object")
+    if expected == "object":
+        if not isinstance(value, dict):
+            return [f"{where}: must be an object"]
+        props = schema.get("properties") or {}
+        for key in schema.get("required") or []:
+            if key not in value:
+                errors.append(f"{key}: required field is missing")
+        if schema.get("additionalProperties") is False:
+            for key in value:
+                if key not in props:
+                    allowed = ", ".join(sorted(props))
+                    errors.append(f"{key}: unknown field (allowed: {allowed})")
+        for key, item in value.items():
+            if key in props:
+                errors.extend(validate_value(props[key], item, key))
+    elif expected == "string":
+        if not isinstance(value, str):
+            errors.append(f"{where}: must be a string")
+        else:
+            if "minLength" in schema and len(value) < schema["minLength"]:
+                errors.append(f"{where}: must be at least {schema['minLength']} character(s)")
+            if "maxLength" in schema and len(value) > schema["maxLength"]:
+                errors.append(f"{where}: must be at most {schema['maxLength']} character(s)")
+            if "enum" in schema and value not in schema["enum"]:
+                errors.append(f"{where}: must be one of {', '.join(map(str, schema['enum']))}")
+    elif expected == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            errors.append(f"{where}: must be an integer")
+        else:
+            if "minimum" in schema and value < schema["minimum"]:
+                errors.append(f"{where}: must be >= {schema['minimum']}")
+            if "maximum" in schema and value > schema["maximum"]:
+                errors.append(f"{where}: must be <= {schema['maximum']}")
+    elif expected == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"{where}: must be a number")
+        else:
+            if "minimum" in schema and value < schema["minimum"]:
+                errors.append(f"{where}: must be >= {schema['minimum']}")
+            if "maximum" in schema and value > schema["maximum"]:
+                errors.append(f"{where}: must be <= {schema['maximum']}")
+    elif expected == "boolean":
+        if not isinstance(value, bool):
+            errors.append(f"{where}: must be true or false")
+    else:
+        errors.append(f"{where}: unsupported schema type {expected!r}")
+    return errors
+
+
+def apply_defaults(schema: dict[str, Any], value: Any) -> Any:
+    if not isinstance(value, dict) or schema.get("type") != "object":
+        return value
+    props = schema.get("properties") or {}
+    out = dict(value)
+    for key, prop in props.items():
+        if key not in out and "default" in prop:
+            default = prop["default"]
+            if isinstance(default, (list, dict)):
+                default = json.loads(json.dumps(default))
+            out[key] = default
+    return out
+
+
+# ----------------------------------------------------------------------- handlers
+def _h_list_dir(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    max_entries = max(10, min(1000, ctx.max_output // 128))
+    return ctx.workspace.list_dir(args.get("path", "."), max_entries=max_entries)
+
+
+def _h_read_file(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    return ctx.workspace.read_file(
+        args["path"],
+        start_line=args.get("start_line", 1),
+        max_lines=args.get("max_lines"),
+        max_bytes=max(256, ctx.max_output - 1024),
+    )
+
+
+def _h_write_file(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return ctx.workspace.write_file_preview(args["path"], args["content"])
+    return ctx.workspace.write_file(args["path"], args["content"])
+
+
+def _h_edit_file(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    if dry_run:
+        return ctx.workspace.edit_file_preview(
+            args["path"], args["old_text"], args["new_text"], args.get("expected_replacements", 1)
+        )
+    return ctx.workspace.edit_file(
+        args["path"], args["old_text"], args["new_text"], args.get("expected_replacements", 1)
+    )
+
+
+def _h_search_text(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    return ctx.workspace.search_text(
+        args["pattern"],
+        path=args.get("path", "."),
+        glob=args.get("glob"),
+        ignore_case=args.get("ignore_case", False),
+        max_results=args.get("max_results", 100),
+    )
+
+
+def _h_run_shell(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    command = args["command"]
+    timeout = args.get("timeout", ctx.shell_timeout)
+    if dry_run:
+        return {
+            "kind": "shell",
+            "command": command,
+            "shell": ctx.shell.describe(),
+            "cwd": str(ctx.workspace.root),
+            "timeout": timeout,
+        }
+    return process.run_shell(
+        command,
+        workspace_root=ctx.workspace.root,
+        shell=ctx.shell,
+        timeout=float(timeout),
+        max_output=ctx.max_output,
+    )
+
+
+# ------------------------------------------------------------------------- specs
+def _build_specs(ctx: ToolContext) -> dict[str, ToolSpec]:
+    specs = [
+        ToolSpec(
+            name="list_dir",
+            description=(
+                "List files and directories in a workspace directory (non-recursive). "
+                "Directory names end with '/'; file entries include their size in bytes."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory relative to the workspace root. Defaults to '.'.",
+                    }
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            read_only=True,
+            handler=_h_list_dir,
+        ),
+        ToolSpec(
+            name="read_file",
+            description=(
+                "Read a text file from the workspace. Returns lines prefixed with their 1-based "
+                "line number and tab. Supports start_line/max_lines for large files. Binary "
+                "files are rejected. Output is bounded; use ranges for very large files."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to the workspace root."},
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "First line to return (1-based).",
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of lines to return.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            read_only=True,
+            handler=_h_read_file,
+        ),
+        ToolSpec(
+            name="write_file",
+            description=(
+                "Create or overwrite a text file in the workspace with the given full content. "
+                "Shows a diff for approval when the file already exists. Preserves the existing "
+                "file's encoding and newline style. Prefer edit_file for small changes."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to the workspace root."},
+                    "content": {"type": "string", "description": "Full new text content of the file."},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+            read_only=False,
+            handler=_h_write_file,
+        ),
+        ToolSpec(
+            name="edit_file",
+            description=(
+                "Replace an exact substring in a text file. old_text must match the file exactly "
+                "(newlines are normalized to the file's style) and must occur exactly "
+                "expected_replacements times (default 1); otherwise the edit is refused and the "
+                "file is untouched. Preserves encoding, BOM and newline style."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to the workspace root."},
+                    "old_text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": (
+                            "Exact existing text to replace. Include enough surrounding context "
+                            "so it matches the intended location."
+                        ),
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text (may be empty to delete).",
+                    },
+                    "expected_replacements": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "Exact number of occurrences old_text must match.",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": False,
+            },
+            read_only=False,
+            handler=_h_edit_file,
+        ),
+        ToolSpec(
+            name="search_text",
+            description=(
+                "Search text files under a workspace path using a Python regular expression. "
+                "Skips binary files, files over 1 MB, and common vendor/cache directories "
+                "(.git, node_modules, __pycache__, .venv, ...). Returns path, line number and "
+                "matching line text."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Python regular expression (case-sensitive unless ignore_case).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "default": ".",
+                        "description": "File or directory to search, relative to the workspace root.",
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Only search files matching this glob (e.g. '*.py'); may include '/' for relative paths.",
+                    },
+                    "ignore_case": {"type": "boolean", "default": False},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+            read_only=True,
+            handler=_h_search_text,
+        ),
+        ToolSpec(
+            name="run_shell",
+            description=(
+                f"Run a shell command in the workspace through {ctx.shell.describe()}. "
+                "Runs with the current user's full permissions (NOT sandboxed). Non-interactive: "
+                "stdin is closed. Returns exit_code, stdout, stderr and truncation flags. "
+                f"Default timeout: {ctx.shell_timeout:g}s; on timeout the process tree is killed."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32768,
+                        "description": "Shell command to run. Keep it non-interactive.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 3600,
+                        "description": f"Timeout in seconds (default {ctx.shell_timeout:g}).",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+            read_only=False,
+            handler=_h_run_shell,
+        ),
+    ]
+    return {spec.name: spec for spec in specs}
+
+
+# -------------------------------------------------------------------- registry
+def _describe_target(name: str, args: dict[str, Any]) -> str:
+    if name == "list_dir":
+        return str(args.get("path", "."))
+    if name in ("read_file", "write_file", "edit_file"):
+        return str(args.get("path", ""))
+    if name == "search_text":
+        return f"{args.get('pattern', '')!r} in {args.get('path', '.')}"
+    if name == "run_shell":
+        return str(args.get("command", ""))[:200].replace("\n", " ")
+    return ""
+
+
+def _summarize(name: str, payload: dict[str, Any]) -> str:
+    if name == "list_dir":
+        total = payload.get("total", 0)
+        shown = len(payload.get("entries") or [])
+        text = f"{shown} of {total} entries"
+        if payload.get("truncated"):
+            text += " (truncated)"
+        return text
+    if name == "read_file":
+        total = payload.get("total_lines")
+        if not total:
+            return "empty file"
+        text = f"lines {payload.get('start_line')}-{payload.get('end_line')} of {total}"
+        if payload.get("truncated"):
+            text += " (truncated)"
+        if payload.get("more_lines"):
+            text += " (more lines available)"
+        return text
+    if name == "write_file":
+        text = f"{payload.get('bytes', 0)} bytes"
+        if payload.get("created"):
+            text += " created"
+        elif not payload.get("changed", True):
+            text += " (unchanged)"
+        else:
+            text += f" (+{payload.get('added', 0)} -{payload.get('removed', 0)})"
+        return text
+    if name == "edit_file":
+        return (
+            f"{payload.get('replacements', 0)} replacement(s) "
+            f"(+{payload.get('added', 0)} -{payload.get('removed', 0)})"
+        )
+    if name == "search_text":
+        text = f"{payload.get('match_count', 0)} match(es), {payload.get('files_scanned', 0)} files scanned"
+        if payload.get("truncated"):
+            text += " (truncated)"
+        return text
+    if name == "run_shell":
+        if payload.get("timed_out"):
+            return f"timed out after {payload.get('duration_ms', 0)} ms"
+        text = f"exit {payload.get('exit_code')}, {payload.get('duration_ms', 0)} ms"
+        if payload.get("truncated"):
+            text += " (output truncated)"
+        return text
+    return ""
+
+
+class ToolRegistry:
+    def __init__(self, context: ToolContext, *, tools_mode: str = "all") -> None:
+        self.context = context
+        self.tools_mode = tools_mode
+        specs = _build_specs(context)
+        if tools_mode == "none":
+            self.specs: dict[str, ToolSpec] = {}
+        elif tools_mode == "readonly":
+            self.specs = {name: spec for name, spec in specs.items() if spec.read_only}
+        else:
+            self.specs = specs
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                },
+            }
+            for spec in self.specs.values()
+        ]
+
+    def execute(
+        self,
+        call: ToolCall,
+        approval: ApprovalPolicy,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ToolResult:
+        started = time.monotonic()
+        preview: Optional[dict[str, Any]] = None
+        target = ""
+        raw_arguments = call.arguments if isinstance(call.arguments, str) else ""
+        args_preview = (
+            raw_arguments if len(raw_arguments) <= 4000 else raw_arguments[:4000] + "...[truncated]"
+        )
+
+        def finish(
+            ok: bool,
+            payload: Optional[dict[str, Any]] = None,
+            *,
+            error_code: Optional[str] = None,
+            error_message: Optional[str] = None,
+            summary: str = "",
+        ) -> ToolResult:
+            if ok:
+                content_obj: dict[str, Any] = {"ok": True}
+                if payload:
+                    content_obj.update(payload)
+            else:
+                content_obj = {"ok": False, "error": {"code": error_code, "message": error_message}}
+            content = json.dumps(content_obj, ensure_ascii=False, separators=(",", ":"))
+            if len(content.encode("utf-8")) > self.context.max_output:
+                # JSON escaping can expand characters up to 6x (\u00XX), so size the
+                # preview conservatively to keep the whole wrapper under max_output.
+                keep = max(0, (self.context.max_output - 96) // 6)
+                content = json.dumps(
+                    {"ok": ok, "truncated": True, "preview": trim_utf8(content, keep)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            duration_ms = int((time.monotonic() - started) * 1000)
+            result = ToolResult(
+                call_id=call.id,
+                name=call.name,
+                ok=ok,
+                content=content,
+                duration_ms=duration_ms,
+                error_code=error_code,
+                error_message=error_message,
+                summary=summary,
+                preview=preview,
+            )
+            emit(
+                {
+                    "type": "tool.result",
+                    "id": call.id,
+                    "name": call.name,
+                    "ok": ok,
+                    "error_code": error_code,
+                    "error_message": error_message,
+                    "summary": summary,
+                    "duration_ms": duration_ms,
+                    "target": target,
+                }
+            )
+            return result
+
+        spec = self.specs.get(call.name)
+        args_obj: Optional[dict[str, Any]] = None
+        arg_error: Optional[tuple[str, str]] = None
+
+        if spec is None:
+            if call.name in ALL_TOOL_NAMES:
+                arg_error = (
+                    "tool_not_allowed",
+                    f"tool {call.name!r} is disabled (--tools {self.tools_mode})",
+                )
+            else:
+                available = ", ".join(sorted(self.specs)) or "(none)"
+                arg_error = (
+                    "unknown_tool",
+                    f"unknown tool {call.name!r}; available tools: {available}",
+                )
+        elif len(raw_arguments.encode("utf-8", "replace")) > MAX_ARGUMENT_BYTES:
+            arg_error = ("invalid_arguments", f"tool arguments exceed {MAX_ARGUMENT_BYTES} bytes")
+        else:
+            try:
+                parsed = strict_json_loads(raw_arguments)
+            except ValueError as exc:
+                arg_error = ("invalid_json", f"tool arguments are not valid JSON: {exc}")
+            else:
+                if not isinstance(parsed, dict):
+                    arg_error = ("invalid_arguments", "tool arguments must be a JSON object")
+                else:
+                    errors = validate_value(spec.parameters, parsed)
+                    if errors:
+                        arg_error = ("invalid_arguments", "; ".join(errors[:8]))
+                    else:
+                        args_obj = apply_defaults(spec.parameters, parsed)
+
+        if args_obj is not None and spec is not None:
+            target = _describe_target(call.name, args_obj)
+            if not spec.read_only:
+                try:
+                    preview = spec.handler(args_obj, self.context, True)
+                    if call.name == "run_shell" and isinstance(preview, dict):
+                        target = str(preview.get("command", ""))[:200]
+                except AgentError as exc:
+                    arg_error = (exc.code, exc.message)
+                except Exception as exc:  # pragma: no cover - defensive
+                    arg_error = ("tool_error", f"{type(exc).__name__}: {exc}")
+
+        emit(
+            {
+                "type": "tool.call",
+                "id": call.id,
+                "name": call.name,
+                "arguments": args_preview,
+                "arguments_truncated": len(raw_arguments) > 4000,
+                "preview": preview,
+                "target": target,
+            }
+        )
+
+        if spec is None or arg_error is not None:
+            code, message = arg_error if arg_error is not None else ("unknown_tool", "unknown tool")
+            return finish(False, error_code=code, error_message=message)
+
+        if not spec.read_only:
+            decision = approval.authorize(
+                ApprovalRequest(name=call.name, target=target, preview=preview or {})
+            )
+            scope = "command" if (call.name == "run_shell" and decision == "always") else "tool"
+            emit(
+                {
+                    "type": "tool.approval",
+                    "id": call.id,
+                    "name": call.name,
+                    "decision": decision,
+                    "scope": scope,
+                }
+            )
+            if decision == "quit":
+                raise UserQuit("user quit at the approval prompt")
+            if decision == "deny":
+                return finish(
+                    False,
+                    error_code="approval_denied",
+                    error_message=f"the user denied this {call.name} call",
+                )
+
+        try:
+            payload = spec.handler(args_obj or {}, self.context, False)
+        except AgentError as exc:
+            return finish(False, error_code=exc.code, error_message=exc.message)
+        except Exception as exc:  # pragma: no cover - defensive
+            return finish(False, error_code="tool_error", error_message=f"{type(exc).__name__}: {exc}")
+
+        return finish(True, payload, summary=_summarize(call.name, payload))

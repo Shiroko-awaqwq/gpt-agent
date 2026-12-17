@@ -49,6 +49,9 @@ class DefaultsAndCliTests(ConfigTestBase):
         self.assertEqual(cfg.api_key, "env-key")
         self.assertEqual(cfg.reasoning_effort, "medium")
         self.assertEqual(cfg.max_tokens, 16000)
+        self.assertEqual(cfg.approval, "ask")
+        self.assertEqual(cfg.shell, "auto")
+        self.assertEqual(cfg.tools, "all")
         self.assertEqual(cfg.color, "auto")
         self.assertTrue(cfg.stream)
         self.assertFalse(cfg.print_mode)
@@ -66,24 +69,40 @@ class DefaultsAndCliTests(ConfigTestBase):
         cfg = self.resolve(
             "--model", "m2", "--base-url", "https://example.test/v1",
             "--effort", "low", "--max-tokens", "500", "--request-timeout", "30",
-            "--max-context-chars", "1000", "--color", "never", "--no-stream",
-            "--session", "s1", "--file", "a.txt", "--allow-insecure-http",
+            "--shell-timeout", "15", "--max-steps", "5", "--max-tool-calls", "7",
+            "--max-tool-output", "2048", "--max-context-chars", "1000",
+            "--approval", "deny", "--shell", "bash", "--tools", "readonly",
+            "--color", "never", "--no-stream", "--session", "s1", "--file", "a.txt",
+            "--allow-outside-workspace", "--allow-insecure-http",
         )
         self.assertEqual(cfg.model, "m2")
         self.assertEqual(cfg.base_url, "https://example.test/v1")
         self.assertEqual(cfg.reasoning_effort, "low")
         self.assertEqual(cfg.max_tokens, 500)
         self.assertEqual(cfg.request_timeout, 30.0)
+        self.assertEqual(cfg.shell_timeout, 15.0)
+        self.assertEqual(cfg.max_steps, 5)
+        self.assertEqual(cfg.max_tool_calls, 7)
+        self.assertEqual(cfg.max_tool_output, 2048)
         self.assertEqual(cfg.max_context_chars, 1000)
+        self.assertEqual(cfg.approval, "deny")
+        self.assertEqual(cfg.shell, "bash")
+        self.assertEqual(cfg.tools, "readonly")
         self.assertEqual(cfg.color, "never")
         self.assertFalse(cfg.stream)
         self.assertEqual(cfg.session, "s1")
         self.assertEqual(cfg.files, ["a.txt"])
+        self.assertTrue(cfg.allow_outside)
         self.assertTrue(cfg.allow_insecure_http)
 
     def test_effort_none_omits_parameter(self):
         cfg = self.resolve("--effort", "none")
         self.assertIsNone(cfg.reasoning_effort)
+
+    def test_yes_is_approval_allow_and_conflicts_with_deny(self):
+        self.assertEqual(self.resolve("--yes").approval, "allow")
+        with self.assertRaises(UsageError):
+            self.resolve("--yes", "--approval", "deny")
 
     def test_base_url_validation(self):
         self.assertEqual(self.resolve("--base-url", "http://127.0.0.1:8080/v1").base_url, "http://127.0.0.1:8080/v1")
@@ -105,12 +124,6 @@ class DefaultsAndCliTests(ConfigTestBase):
                 resolve_config(ns)
         self.assertIn("workspace directory does not exist", ctx.exception.message)
 
-    def test_removed_tool_flags_are_rejected(self):
-        parser = _build_parser()
-        for flag in ("--yes", "--approval", "--shell", "--tools", "--max-tool-calls"):
-            with self.assertRaises(SystemExit):
-                parser.parse_args([flag, "hi"])
-
 
 class ConfigFileTests(ConfigTestBase):
     def test_config_file_values_and_precedence(self):
@@ -118,6 +131,7 @@ class ConfigFileTests(ConfigTestBase):
             'model = "from-config"\n'
             'reasoning_effort = "high"\n'
             'max_tokens = 2222\n'
+            'approval = "deny"\n'
             'api_key = "config-key"\n'
         )
         # An empty env value counts as unset, so the config-file key is used.
@@ -126,6 +140,7 @@ class ConfigFileTests(ConfigTestBase):
         self.assertEqual(cfg.model, "from-config")
         self.assertEqual(cfg.reasoning_effort, "high")
         self.assertEqual(cfg.max_tokens, 2222)
+        self.assertEqual(cfg.approval, "deny")
         self.assertEqual(cfg.api_key, "config-key")
 
         with mock.patch.dict(os.environ, {"MODELFLARE_MODEL": "from-env", "MODELFLARE_API_KEY": "env-key"}):
@@ -156,10 +171,6 @@ class ConfigFileTests(ConfigTestBase):
         with self.assertRaises(UsageError) as ctx:
             self.resolve()
         self.assertIn("unknown key", ctx.exception.message)
-
-        self.write_config('tools = "all"\n')
-        with self.assertRaises(UsageError):
-            self.resolve()
 
         self.write_config('max_steps = "lots"\n')
         with self.assertRaises(UsageError):

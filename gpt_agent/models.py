@@ -44,6 +44,11 @@ class ProtocolError(AgentError):
     code = "protocol_error"
 
 
+class WorkspaceError(AgentError):
+    exit_code = EXIT_WORKSPACE
+    code = "workspace_error"
+
+
 class SessionError(AgentError):
     exit_code = EXIT_WORKSPACE
     code = "session_error"
@@ -54,12 +59,39 @@ class RequestTimeout(AgentError):
     code = "timeout"
 
 
+class UserQuit(AgentError):
+    exit_code = EXIT_INTERRUPTED
+    code = "user_quit"
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str
+    index: int = 0
+
+
 @dataclass
 class AssistantTurn:
     content: Optional[str]
+    tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: Optional[str] = None
     usage: Optional[dict[str, Any]] = None
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ToolResult:
+    call_id: str
+    name: str
+    ok: bool
+    content: str
+    duration_ms: int = 0
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    summary: str = ""
+    preview: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -68,7 +100,10 @@ class RunResult:
     reason: str = ""
     answer: Optional[str] = None
     steps: int = 0
+    tool_calls: int = 0
     usage: Optional[dict[str, Any]] = None
+    tool_errors: list[dict[str, Any]] = field(default_factory=list)
+    tool_denials: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[dict[str, Any]] = None
     exit_code: int = EXIT_OK
 
@@ -78,7 +113,10 @@ class RunResult:
             "reason": self.reason,
             "answer": self.answer,
             "steps": self.steps,
+            "tool_calls": self.tool_calls,
             "usage": self.usage,
+            "tool_errors": self.tool_errors,
+            "tool_denials": self.tool_denials,
             "exit_code": self.exit_code,
         }
         if self.error is not None:
