@@ -57,20 +57,18 @@ def parse_driver_line(line: str) -> dict[str, Any]:
 
 
 def read_driver_message(stdin: TextIO) -> Optional[dict[str, Any]]:
-    """Read one JSON line from stdin, or None on EOF."""
-    line = stdin.readline()
-    if line == "":
-        return None
-    text = line.strip()
-    if not text:
-        return None
-    try:
+    """Read one JSON line from stdin, or None on EOF. Blank lines are skipped."""
+    while True:
+        line = stdin.readline()
+        if line == "":
+            return None
+        text = line.strip()
+        if not text:
+            continue
         msg = parse_driver_line(text)
-    except DriverError as exc:
-        raise exc
-    if msg.get("run") is not None and not isinstance(msg["run"], str):
-        raise DriverError("'run' must be a string run id")
-    return msg
+        if msg.get("run") is not None and not isinstance(msg["run"], str):
+            raise DriverError("'run' must be a string run id")
+        return msg
 
 
 def write_event(out: TextIO, event: dict[str, Any]) -> None:
