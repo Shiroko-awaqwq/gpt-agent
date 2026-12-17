@@ -12,6 +12,7 @@ EXIT_API = 3
 EXIT_PROTOCOL = 4
 EXIT_WORKSPACE = 5
 EXIT_INCOMPLETE = 6
+EXIT_DELEGATED = 7
 EXIT_TIMEOUT = 124
 EXIT_INTERRUPTED = 130
 
@@ -92,6 +93,7 @@ class ToolResult:
     error_message: Optional[str] = None
     summary: str = ""
     preview: Optional[dict[str, Any]] = None
+    delegated: bool = False
 
 
 @dataclass
@@ -104,6 +106,7 @@ class RunResult:
     usage: Optional[dict[str, Any]] = None
     tool_errors: list[dict[str, Any]] = field(default_factory=list)
     tool_denials: list[dict[str, Any]] = field(default_factory=list)
+    pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[dict[str, Any]] = None
     exit_code: int = EXIT_OK
 
@@ -119,6 +122,8 @@ class RunResult:
             "tool_denials": self.tool_denials,
             "exit_code": self.exit_code,
         }
+        if self.pending_tool_calls:
+            data["pending_tool_calls"] = self.pending_tool_calls
         if self.error is not None:
             data["error"] = self.error
         return data

@@ -607,5 +607,159 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("gpt-agent 0.1.0", proc.stdout)
 
 
+class DelegatedCliTests(CliTestBase):
+    def _env(self):
+        env = dict(os.environ)
+        for key in ("MODELFLARE_API_KEY", "MODELFLARE_BASE_URL", "MODELFLARE_MODEL"):
+            env.pop(key, None)
+        env.update({
+            "GPT_AGENT_HOME": str(self.home),
+            "MODELFLARE_BASE_URL": self.server.url,
+            "MODELFLARE_API_KEY": "test-key",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONPATH": str(REPO_ROOT),
+        })
+        return env
+
+    def test_delegated_mode_emits_run_delegated_and_exits_7(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"out.txt","content":"data"}')])
+        )
+        proc = self.run_cli(["--tools", "delegated", "--jsonl", "--session", "s", "write out.txt"])
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        delegated = next(e for e in events if e["type"] == "run.delegated")
+        self.assertEqual(delegated["protocol"], 1)
+        pending = delegated["pending_tool_calls"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["id"], "c1")
+        self.assertEqual(pending[0]["owner"], "delegate")
+        self.assertEqual(pending[0]["preview"]["kind"], "file_change")
+        self.assertFalse((self.workspace / "out.txt").exists())
+        state = json.loads((self.sessions_dir() / "s.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["pending_tool_calls"], ["c1"])
+        self.assertEqual([m["role"] for m in state["messages"]], ["user", "assistant"])
+
+    def test_drive_mode_round_trip(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"out.txt","content":"data"}')]),
+            text_completion("script done"),
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "gpt_agent", "--cwd", str(self.workspace), "--color", "never",
+             "--tools", "delegated", "--session", "d", "--drive", "write out.txt"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env=self._env(),
+        )
+        seen = []
+        final = None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                self.fail(f"unexpected EOF; stderr={proc.stderr.read()}")
+            event = json.loads(line)
+            seen.append(event["type"])
+            if event["type"] == "run.delegated":
+                proc.stdin.write(json.dumps({"type": "tool_results", "results": {"c1": {"ok": True}}}) + "\n")
+                proc.stdin.flush()
+            if event["type"] == "run.completed":
+                final = event
+                break
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 0, proc.stderr.read())
+        self.assertEqual(final["answer"], "script done")
+        self.assertIn("tool.delegate", seen)
+        self.assertIn("run.delegated", seen)
+        self.assertFalse((self.workspace / "out.txt").exists())
+        sent = self.server.requests[1]["body"]["messages"]
+        self.assertEqual(sent[-1]["role"], "tool")
+        self.assertEqual(json.loads(sent[-1]["content"]), {"ok": True})
+
+    def test_drive_eof_with_pending_records_state_unknown(self):
+        sessions = self.sessions_dir()
+        sessions.mkdir(parents=True, exist_ok=True)
+        state = {
+            "schema_version": 1, "session_id": "crash", "workspace": str(self.workspace.resolve()),
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "model": "m", "pending_tool_calls": ["c1"],
+            "messages": [
+                {"role": "user", "content": "write"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "write_file", "arguments": '{"path":"x","content":"y"}'}}
+                ]},
+            ],
+        }
+        (sessions / "crash.json").write_text(json.dumps(state), encoding="utf-8")
+        self.server.script(text_completion("recovered"))
+        proc = subprocess.run(
+            [sys.executable, "-m", "gpt_agent", "--cwd", str(self.workspace), "--color", "never",
+             "--tools", "delegated", "--session", "crash", "--continue", "--drive"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", timeout=30, env=self._env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(events[0]["type"], "run.delegated")
+        self.assertEqual(events[0]["pending_tool_calls"][0]["id"], "c1")
+        self.assertFalse((self.workspace / "x").exists())
+        sent = self.server.requests[0]["body"]["messages"]
+        tool_msg = next(m for m in sent if m.get("role") == "tool")
+        self.assertEqual(tool_msg["tool_call_id"], "c1")
+        self.assertEqual(json.loads(tool_msg["content"])["error"]["code"], "state_unknown")
+        repaired = json.loads((sessions / "crash.json").read_text(encoding="utf-8"))
+        self.assertEqual(repaired["pending_tool_calls"], [])
+
+    def test_tool_results_file_resumes_in_new_process(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"out.txt","content":"data"}')])
+        )
+        proc = self.run_cli(["--tools", "delegated", "--jsonl", "--session", "s", "write out.txt"])
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+
+        self.server.script(text_completion("all good after result"))
+        results_path = self.root / "results.json"
+        results_path.write_text(json.dumps({"c1": {"ok": True}}), encoding="utf-8")
+        proc2 = self.run_cli(
+            ["--tools", "delegated", "--jsonl", "--session", "s", "--continue",
+             "--drive", "--tool-results", str(results_path)],
+            input_text="",
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        events = [json.loads(line) for line in proc2.stdout.splitlines() if line.strip()]
+        self.assertEqual(events[-1]["type"], "run.completed")
+        self.assertEqual(events[-1]["answer"], "all good after result")
+        state = json.loads((self.sessions_dir() / "s.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["pending_tool_calls"], [])
+        self.assertEqual([m["role"] for m in state["messages"]], ["user", "assistant", "tool", "assistant"])
+
+    def test_tool_owner_override(self):
+        self.server.script(
+            tool_completion([("c1", "read_file", '{"path":"a.txt"}')]),
+        )
+        self.write_file("a.txt", "hello\n")
+        proc = self.run_cli(
+            ["--tools", "delegated", "--tool-owner", "read_file=delegate", "--jsonl", "read"]
+        )
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        delegated = next(e for e in events if e["type"] == "run.delegated")
+        self.assertEqual(delegated["pending_tool_calls"][0]["name"], "read_file")
+        self.assertIn("config override", delegated["pending_tool_calls"][0]["reason"])
+
+    def test_drive_conflicts_with_print(self):
+        proc = self.run_cli(["--drive", "--print", "hi"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("jsonl event protocol", proc.stderr)
+
+    def test_tool_results_requires_drive(self):
+        path = self.root / "r.json"
+        path.write_text("{}", encoding="utf-8")
+        proc = self.run_cli(["--tool-results", str(path), "hi"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--tool-results requires --drive", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

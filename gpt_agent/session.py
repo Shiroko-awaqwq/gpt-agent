@@ -23,7 +23,8 @@ STATE_UNKNOWN_CONTENT = json.dumps(
             "code": "state_unknown",
             "message": (
                 "The session was interrupted before this tool call's result was recorded. "
-                "The tool may or may not have run; verify the current state before trying again."
+                "The tool may or may not have run, or the call was handed to the main agent "
+                "and its result was never recorded; verify the current state before trying again."
             ),
         },
     },
@@ -46,16 +47,24 @@ def new_state(session_id: str, workspace_root: Path | str, model: str) -> dict[s
         "updated_at": now,
         "model": model,
         "messages": [],
+        "pending_tool_calls": [],
     }
 
 
-def repair_incomplete(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+def repair_incomplete(
+    messages: list[dict[str, Any]], pending_ids: Optional[set[str]] = None
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Make an interrupted transcript protocol-valid without re-running anything.
 
     Any assistant tool call that lacks a recorded ``tool`` result gets a synthetic
     result with code ``state_unknown`` so the model knows it must check reality
     instead of assuming the call succeeded, failed, or ran twice.
+
+    ``pending_ids`` are calls that were deliberately handed to the main agent
+    and are still waiting for a result; they are left unanswered so the caller
+    can supply the result on resume.
     """
+    pending = set(pending_ids or ())
     out: list[dict[str, Any]] = []
     notes: list[str] = []
     index = 0
@@ -80,7 +89,7 @@ def repair_incomplete(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
                     recorded.add(call_id)
                 cursor += 1
             for call_id in call_ids:
-                if call_id not in recorded:
+                if call_id not in recorded and call_id not in pending:
                     out.append({"role": "tool", "tool_call_id": call_id, "content": STATE_UNKNOWN_CONTENT})
                     notes.append(call_id)
             index = cursor
@@ -159,10 +168,12 @@ class SessionStore:
                 f"session {name!r} belongs to workspace {workspace!r}, not {str(expected_workspace)!r}; "
                 "refusing to mix workspaces"
             )
-        repaired, notes = repair_incomplete(messages)
+        pending_raw = state.get("pending_tool_calls")
+        pending_ids = {c for c in pending_raw if isinstance(c, str)} if isinstance(pending_raw, list) else set()
+        repaired, notes = repair_incomplete(messages, pending_ids)
         state["messages"] = repaired
         state["session_id"] = name
-        if notes:
+        if notes or pending_ids:
             # Persist the repair so the recovered transcript is stable across reloads.
             self.save(state)
         return state, notes

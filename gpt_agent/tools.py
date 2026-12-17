@@ -11,6 +11,7 @@ from . import process
 from .approval import ApprovalPolicy, ApprovalRequest
 from .models import AgentError, ToolCall, ToolResult, UserQuit
 from .protocol import strict_json_loads
+from .toolpolicy import ToolPolicy, ToolRouting
 from .workspace import Workspace, trim_utf8
 
 MAX_ARGUMENT_BYTES = 64 * 1024
@@ -400,16 +401,36 @@ def _summarize(name: str, payload: dict[str, Any]) -> str:
 
 
 class ToolRegistry:
-    def __init__(self, context: ToolContext, *, tools_mode: str = "all") -> None:
+    def __init__(
+        self,
+        context: ToolContext,
+        *,
+        tools_mode: str = "all",
+        policy: Optional["ToolPolicy"] = None,
+    ) -> None:
         self.context = context
         self.tools_mode = tools_mode
-        specs = _build_specs(context)
-        if tools_mode == "none":
-            self.specs: dict[str, ToolSpec] = {}
-        elif tools_mode == "readonly":
-            self.specs = {name: spec for name, spec in specs.items() if spec.read_only}
+        full = _build_specs(context)
+        self.all_specs: dict[str, ToolSpec] = full
+        if policy is None:
+            policy = ToolPolicy(
+                tools_mode,
+                read_only_resolver={n: spec.read_only for n, spec in full.items()},
+            )
         else:
-            self.specs = specs
+            merged = {n: spec.read_only for n, spec in full.items()}
+            merged.update(policy.read_only)
+            policy.read_only = merged
+        self.policy = policy
+        # Tools whose routed owner is "deny" are not advertised to the model at
+        # all; delegated and local tools are both advertised normally.
+        allowed: dict[str, ToolSpec] = {}
+        for name, spec in full.items():
+            route = policy.route(name)
+            if route.owner == "deny":
+                continue
+            allowed[name] = spec
+        self.specs = allowed
 
     def schemas(self) -> list[dict[str, Any]]:
         return [
@@ -424,12 +445,81 @@ class ToolRegistry:
             for spec in self.specs.values()
         ]
 
-    def execute(
+    def route(self, call: ToolCall) -> ToolRouting:
+        return self.policy.route(call.name)
+
+    def _finish(
         self,
         call: ToolCall,
-        approval: ApprovalPolicy,
+        started: float,
+        target: str,
+        preview: Optional[dict[str, Any]],
         emit: Callable[[dict[str, Any]], None],
+        ok: bool,
+        payload: Optional[dict[str, Any]] = None,
+        *,
+        error_code: Optional[str] = None,
+        error_message: Optional[str] = None,
+        summary: str = "",
+        delegated: bool = False,
     ) -> ToolResult:
+        if ok:
+            content_obj: dict[str, Any] = {"ok": True}
+            if payload:
+                content_obj.update(payload)
+        else:
+            content_obj = {"ok": False, "error": {"code": error_code, "message": error_message}}
+        content = json.dumps(content_obj, ensure_ascii=False, separators=(",", ":"))
+        if len(content.encode("utf-8")) > self.context.max_output:
+            # JSON escaping can expand characters up to 6x (\u00XX), so size the
+            # preview conservatively to keep the whole wrapper under max_output.
+            keep = max(0, (self.context.max_output - 96) // 6)
+            content = json.dumps(
+                {"ok": ok, "truncated": True, "preview": trim_utf8(content, keep)},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        result = ToolResult(
+            call_id=call.id,
+            name=call.name,
+            ok=ok,
+            content=content,
+            duration_ms=duration_ms,
+            error_code=error_code,
+            error_message=error_message,
+            summary=summary,
+            preview=preview,
+            delegated=delegated,
+        )
+        emit(
+            {
+                "type": "tool.result",
+                "id": call.id,
+                "name": call.name,
+                "ok": ok,
+                "error_code": error_code,
+                "error_message": error_message,
+                "summary": summary,
+                "duration_ms": duration_ms,
+                "target": target,
+                "delegated": delegated,
+            }
+        )
+        return result
+
+    def validate_and_preview(
+        self,
+        call: ToolCall,
+        emit: Callable[[dict[str, Any]], None],
+        *,
+        announce: bool = True,
+    ) -> tuple[Optional[ToolSpec], Optional[dict[str, Any]], Optional[dict[str, Any]], tuple[str, str], str, float, Optional[dict[str, Any]]]:
+        """Validate arguments and build the preview.
+
+        Returns (spec, args, preview, error, target, started, call_event).
+        ``error`` is ("", "") when valid.
+        """
         started = time.monotonic()
         preview: Optional[dict[str, Any]] = None
         target = ""
@@ -437,68 +527,20 @@ class ToolRegistry:
         args_preview = (
             raw_arguments if len(raw_arguments) <= 4000 else raw_arguments[:4000] + "...[truncated]"
         )
-
-        def finish(
-            ok: bool,
-            payload: Optional[dict[str, Any]] = None,
-            *,
-            error_code: Optional[str] = None,
-            error_message: Optional[str] = None,
-            summary: str = "",
-        ) -> ToolResult:
-            if ok:
-                content_obj: dict[str, Any] = {"ok": True}
-                if payload:
-                    content_obj.update(payload)
-            else:
-                content_obj = {"ok": False, "error": {"code": error_code, "message": error_message}}
-            content = json.dumps(content_obj, ensure_ascii=False, separators=(",", ":"))
-            if len(content.encode("utf-8")) > self.context.max_output:
-                # JSON escaping can expand characters up to 6x (\u00XX), so size the
-                # preview conservatively to keep the whole wrapper under max_output.
-                keep = max(0, (self.context.max_output - 96) // 6)
-                content = json.dumps(
-                    {"ok": ok, "truncated": True, "preview": trim_utf8(content, keep)},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-            duration_ms = int((time.monotonic() - started) * 1000)
-            result = ToolResult(
-                call_id=call.id,
-                name=call.name,
-                ok=ok,
-                content=content,
-                duration_ms=duration_ms,
-                error_code=error_code,
-                error_message=error_message,
-                summary=summary,
-                preview=preview,
-            )
-            emit(
-                {
-                    "type": "tool.result",
-                    "id": call.id,
-                    "name": call.name,
-                    "ok": ok,
-                    "error_code": error_code,
-                    "error_message": error_message,
-                    "summary": summary,
-                    "duration_ms": duration_ms,
-                    "target": target,
-                }
-            )
-            return result
-
         spec = self.specs.get(call.name)
         args_obj: Optional[dict[str, Any]] = None
         arg_error: Optional[tuple[str, str]] = None
 
         if spec is None:
             if call.name in ALL_TOOL_NAMES:
-                arg_error = (
-                    "tool_not_allowed",
-                    f"tool {call.name!r} is disabled (--tools {self.tools_mode})",
-                )
+                route = self.policy.route(call.name)
+                if route.owner == "deny":
+                    arg_error = ("tool_not_allowed", f"tool {call.name!r} is denied ({route.reason})")
+                else:
+                    arg_error = (
+                        "tool_not_allowed",
+                        f"tool {call.name!r} is not available in this configuration",
+                    )
             else:
                 available = ", ".join(sorted(self.specs)) or "(none)"
                 arg_error = (
@@ -534,22 +576,32 @@ class ToolRegistry:
                 except Exception as exc:  # pragma: no cover - defensive
                     arg_error = ("tool_error", f"{type(exc).__name__}: {exc}")
 
-        emit(
-            {
-                "type": "tool.call",
-                "id": call.id,
-                "name": call.name,
-                "arguments": args_preview,
-                "arguments_truncated": len(raw_arguments) > 4000,
-                "preview": preview,
-                "target": target,
-            }
-        )
+        call_event = {
+            "type": "tool.call",
+            "id": call.id,
+            "name": call.name,
+            "arguments": args_preview,
+            "arguments_truncated": len(raw_arguments) > 4000,
+            "preview": preview,
+            "target": target,
+        }
+        if emit is not None and announce:
+            emit(call_event)
+        error = arg_error if arg_error is not None else ("", "")
+        return spec, args_obj, preview, error, target, started, call_event
 
-        if spec is None or arg_error is not None:
-            code, message = arg_error if arg_error is not None else ("unknown_tool", "unknown tool")
-            return finish(False, error_code=code, error_message=message)
-
+    def execute_validated(
+        self,
+        call: ToolCall,
+        spec: ToolSpec,
+        args_obj: dict[str, Any],
+        preview: Optional[dict[str, Any]],
+        target: str,
+        started: float,
+        approval: ApprovalPolicy,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ToolResult:
+        """Run an already validated local tool through the approval gate."""
         if not spec.read_only:
             decision = approval.authorize(
                 ApprovalRequest(name=call.name, target=target, preview=preview or {})
@@ -567,17 +619,39 @@ class ToolRegistry:
             if decision == "quit":
                 raise UserQuit("user quit at the approval prompt")
             if decision == "deny":
-                return finish(
-                    False,
+                return self._finish(
+                    call, started, target, preview, emit, False,
                     error_code="approval_denied",
                     error_message=f"the user denied this {call.name} call",
                 )
 
         try:
-            payload = spec.handler(args_obj or {}, self.context, False)
+            payload = spec.handler(args_obj, self.context, False)
         except AgentError as exc:
-            return finish(False, error_code=exc.code, error_message=exc.message)
+            return self._finish(call, started, target, preview, emit, False, error_code=exc.code, error_message=exc.message)
         except Exception as exc:  # pragma: no cover - defensive
-            return finish(False, error_code="tool_error", error_message=f"{type(exc).__name__}: {exc}")
+            return self._finish(
+                call, started, target, preview, emit, False,
+                error_code="tool_error", error_message=f"{type(exc).__name__}: {exc}",
+            )
+        return self._finish(call, started, target, preview, emit, True, payload, summary=_summarize(call.name, payload))
 
-        return finish(True, payload, summary=_summarize(call.name, payload))
+    def execute(
+        self,
+        call: ToolCall,
+        approval: ApprovalPolicy,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ToolResult:
+        """Validate and locally execute a tool call (legacy entry point).
+
+        Delegation is handled by the Agent loop, which inspects ``route()``
+        first; this method is the local-only path kept for callers that know
+        the call is local.
+        """
+        spec, args_obj, preview, error, target, started, _event = self.validate_and_preview(
+            call, emit, announce=True
+        )
+        if spec is None or error[0]:
+            code, message = error if error[0] else ("unknown_tool", "unknown tool")
+            return self._finish(call, started, target, preview, emit, False, error_code=code, error_message=message)
+        return self.execute_validated(call, spec, args_obj or {}, preview, target, started, approval, emit)

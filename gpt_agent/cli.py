@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 from typing import Any, Optional, TextIO
+from uuid import uuid4
 
 from . import __version__
 from .agent import Agent, AgentOptions
@@ -15,6 +17,7 @@ from .client import OpenAIClient
 from .config import Config, resolve_config
 from .models import (
     AgentError,
+    EXIT_DELEGATED,
     EXIT_INTERNAL,
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -23,8 +26,17 @@ from .models import (
     UsageError,
 )
 from .process import ShellSpec, resolve_shell
+from .delegation import (
+    PROTOCOL_VERSION,
+    DriverError,
+    pending_calls_to_list,
+    read_driver_message,
+    resolve_pending_results,
+    unknown_results_after_eof,
+)
 from .render import Palette, Renderer, color_enabled, stream_is_tty
 from .session import SessionStore, new_state
+from .toolpolicy import ToolPolicy
 from .tools import ToolContext, ToolRegistry
 from .workspace import Workspace
 
@@ -173,8 +185,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Shell used by run_shell (default: auto).",
     )
     parser.add_argument(
-        "--tools", choices=["all", "readonly", "none"], default=None,
-        help="Which tools the model may call (default: all).",
+        "--tools", choices=["all", "readonly", "none", "delegated", "delegate"], default=None,
+        help=(
+            "Which tools the model may call and who runs them: all/readonly/none as before; "
+            "'delegated' runs read-only tools locally and hands side-effecting calls to the "
+            "main agent; 'delegate' hands every call to the main agent (default: all)."
+        ),
+    )
+    parser.add_argument(
+        "--tool-owner", dest="tool_owner", action="append", default=None, metavar="NAME=OWNER",
+        help="Per-tool owner override: local, delegate or deny (repeatable).",
+    )
+    parser.add_argument(
+        "--tool-results", dest="tool_results", metavar="PATH", default=None,
+        help="JSON file mapping pending call ids to results; supplied before the next model request.",
+    )
+    parser.add_argument(
+        "--drive", action="store_true", default=None,
+        help=(
+            "Accept JSON driver messages on stdin (tool_results / prompt / cancel) so a main "
+            "agent can answer delegated calls and continue the same process."
+        ),
     )
     parser.add_argument(
         "--file", dest="files", action="append", default=None, metavar="PATH",
@@ -244,11 +275,11 @@ def _read_prompt_file(path_str: str, what: str) -> str:
 
 
 def _collect_prompt(ns: Any, cfg: Config) -> tuple[Optional[str], bool]:
-    """Return (prompt_text, repl_mode)."""
+    """Return (prompt_text, repl_mode). In --drive mode stdin belongs to the driver."""
     positional = " ".join(ns.prompt).strip() if getattr(ns, "prompt", None) else ""
     stdin_text = ""
     tty = _stdin_is_tty()
-    if not tty:
+    if not tty and not cfg.drive and not cfg.tool_results:
         try:
             data = sys.stdin.read(STDIN_LIMIT + 1) if sys.stdin is not None else ""
         except (OSError, ValueError):
@@ -272,6 +303,8 @@ def _collect_prompt(ns: Any, cfg: Config) -> tuple[Optional[str], bool]:
         text = text + "\n\n" + "\n\n".join(blocks)
     if text:
         return text, False
+    if cfg.drive:
+        return None, False
     if tty:
         if cfg.print_mode or cfg.json_mode or cfg.jsonl_mode:
             raise UsageError("--print, --json and --jsonl require a prompt")
@@ -286,18 +319,25 @@ def build_system_prompt(
     cfg: Config, ws: Workspace, shell_spec: ShellSpec, registry: ToolRegistry
 ) -> str:
     tools_line = ", ".join(sorted(registry.specs)) or "(none)"
+    delegated = sorted(
+        name for name in registry.specs if registry.policy.route(name).owner == "delegate"
+    )
+    delegated_line = ", ".join(delegated) if delegated else "(none)"
     base = (
         "You are gpt-agent, a command-line agent that completes tasks on the user's machine "
         "by calling tools.\n\n"
         "Environment:\n"
         f"- Workspace root: {ws.root}\n"
         f"- Shell for run_shell: {shell_spec.describe()}\n"
-        f"- Enabled tools: {tools_line}\n\n"
+        f"- Enabled tools: {tools_line}\n"
+        f"- Delegated tools (calls are handed to the main agent, not executed here): {delegated_line}\n\n"
         "Working rules:\n"
         "- File tools are restricted to paths inside the workspace root unless the user explicitly allowed outside access.\n"
         "- run_shell runs commands with the current user's full permissions and is not sandboxed. "
         "Prefer file tools for reading and editing; keep shell commands inside the workspace unless the task requires more.\n"
         "- Call tools to get facts from the machine. Never invent file contents, command output, or test results.\n"
+        "- Delegated calls stop the turn; someone else runs them and you continue with the result. "
+        "Do not assume a delegated call succeeded until you see its result.\n"
         "- If tool calls depend on each other's results, issue them in separate turns; do not batch dependent calls in one response.\n"
         "- Read a file before editing it. Use edit_file for localized changes and write_file for new files or full rewrites.\n"
         "- If a tool returns an error, read the message and adjust. Do not repeat the exact same failing call.\n"
@@ -374,6 +414,37 @@ def _emit_final(emit: Any, result: RunResult, payload: dict[str, Any]) -> None:
                 "workspace": payload.get("workspace"),
             }
         )
+    elif result.status == "delegated":
+        emit(
+            {
+                "type": "run.delegated",
+                "run": payload.get("run"),
+                "protocol": PROTOCOL_VERSION,
+                "pending_tool_calls": pending_calls_to_list(result.pending_tool_calls),
+                "steps": result.steps,
+                "tool_calls": result.tool_calls,
+                "usage": result.usage,
+                "exit_code": result.exit_code,
+                "session": payload.get("session"),
+                "model": payload.get("model"),
+                "workspace": payload.get("workspace"),
+            }
+        )
+    elif result.status == "incomplete":
+        emit(
+            {
+                "type": "run.incomplete",
+                "reason": result.reason,
+                "answer": result.answer,
+                "steps": result.steps,
+                "tool_calls": result.tool_calls,
+                "usage": result.usage,
+                "exit_code": result.exit_code,
+                "session": payload.get("session"),
+                "model": payload.get("model"),
+                "workspace": payload.get("workspace"),
+            }
+        )
     else:
         emit({"type": "run.completed", **payload})
 
@@ -381,6 +452,10 @@ def _emit_final(emit: Any, result: RunResult, payload: dict[str, Any]) -> None:
 def _report_status(result: RunResult) -> None:
     if result.status == "incomplete":
         sys.stderr.write(f"gpt-agent: incomplete ({result.reason})\n")
+        sys.stderr.flush()
+    elif result.status == "delegated":
+        names = ", ".join(str(c.get("name")) for c in result.pending_tool_calls)
+        sys.stderr.write(f"gpt-agent: delegated {len(result.pending_tool_calls)} call(s): {names}\n")
         sys.stderr.flush()
     elif result.status == "error" and result.error:
         sys.stderr.write(
@@ -395,26 +470,173 @@ def _execute_turn(
     cfg: Config,
     ws: Workspace,
     session_name: Optional[str],
-    prompt_text: str,
+    prompt_text: Optional[str],
+    *,
+    delegate_results: Optional[dict[str, Any]] = None,
 ) -> RunResult:
     emit = renderer.emit
     model = agent.client.model
     workspace = str(ws.root)
+    run_id = uuid4().hex
     emit(
         {
             "type": "run.started",
+            "run": run_id,
             "model": model,
             "workspace": workspace,
             "session": session_name,
             "stream": cfg.stream,
         }
     )
-    result = agent.run(prompt_text)
+    result = agent.run(prompt_text, delegate_results=delegate_results)
     payload = _payload_from_result(result, model, workspace, session_name)
+    payload["run"] = run_id
     _emit_final(emit, result, payload)
     renderer.finish(payload)
     _report_status(result)
     return result
+
+
+def _persist_pending(
+    store: Optional[SessionStore], state: Optional[dict[str, Any]], result: RunResult
+) -> None:
+    if store is None or state is None:
+        return
+    if result.status == "delegated":
+        state["pending_tool_calls"] = [c.get("id") for c in result.pending_tool_calls]
+    else:
+        state["pending_tool_calls"] = []
+    store.save(state)
+
+
+def _pending_result_map(
+    store: Optional[SessionStore],
+    state: Optional[dict[str, Any]],
+    result: RunResult,
+    results: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    ids = [c.get("id") for c in result.pending_tool_calls if isinstance(c.get("id"), str)]
+    if not ids and state is not None:
+        pending = state.get("pending_tool_calls")
+        if isinstance(pending, list):
+            ids = [c for c in pending if isinstance(c, str)]
+    return resolve_pending_results(ids, results)
+
+
+# ------------------------------------------------------------- driver mode (--drive)
+def _drive_loop(
+    agent: Agent,
+    renderer: Renderer,
+    cfg: Config,
+    ws: Workspace,
+    store: Optional[SessionStore],
+    state: Optional[dict[str, Any]],
+    session_name: Optional[str],
+    prompt_text: Optional[str],
+    *,
+    initial: Optional[RunResult] = None,
+    stdin: Optional[TextIO] = None,
+    out: Optional[TextIO] = None,
+    err: Optional[TextIO] = None,
+) -> int:
+    """Serve a main agent over JSON lines.
+
+    stdout carries only renderer events (jsonl mode). stdin accepts driver
+    messages: tool_results / prompt / cancel. One process can serve many turns;
+    the driver may also exit after each turn and use --session to resume.
+    """
+    stdin = stdin if stdin is not None else sys.stdin
+    out = out if out is not None else sys.stdout
+    err = err if err is not None else sys.stderr
+
+    def run_turn(prompt: Optional[str], results: Optional[dict[str, Any]]) -> RunResult:
+        result = _execute_turn(
+            agent, renderer, cfg, ws, session_name, prompt, delegate_results=results
+        )
+        _persist_pending(store, state, result)
+        return result
+
+    def pending_ids_for(result: Optional[RunResult]) -> list[str]:
+        if result is None:
+            raw = (state or {}).get("pending_tool_calls") or []
+            return [c for c in raw if isinstance(c, str)]
+        return [c.get("id") for c in result.pending_tool_calls if isinstance(c.get("id"), str)]
+
+    last: Optional[RunResult] = initial
+    if last is None and prompt_text is not None:
+        last = run_turn(prompt_text, None)
+    elif last is None:
+        pending = pending_ids_for(None)
+        if pending:
+            # A previous run was interrupted while calls were delegated. Do not
+            # invent results: advertise the calls and wait for the driver.
+            renderer.emit(
+                {
+                    "type": "run.delegated",
+                    "run": "resume",
+                    "protocol": PROTOCOL_VERSION,
+                    "pending_tool_calls": [
+                        {"id": c, "name": "", "owner": "delegate"} for c in pending
+                    ],
+                    "exit_code": EXIT_DELEGATED,
+                    "session": session_name,
+                }
+            )
+
+    while True:
+        pending = pending_ids_for(last)
+        if last is not None and last.status == "delegated":
+            want = "results"
+        elif last is None and pending:
+            want = "results"
+        else:
+            want = "prompt"
+
+        try:
+            msg = read_driver_message(stdin)
+        except DriverError as exc:
+            renderer.emit(
+                {"type": "driver.error", "error": {"code": "bad_driver_message", "message": str(exc)}}
+            )
+            continue
+        if msg is None:
+            if pending:
+                unknown = {cid: unknown_results_after_eof([cid])[cid] for cid in pending}
+                last = run_turn(None, unknown)
+                return last.exit_code
+            return last.exit_code if last is not None else EXIT_OK
+        mtype = msg.get("type")
+        if mtype == "cancel":
+            renderer.emit({"type": "run.cancelled", "run": "cancel", "exit_code": EXIT_INTERRUPTED})
+            return EXIT_INTERRUPTED
+        if mtype == "prompt":
+            if want == "results":
+                renderer.emit(
+                    {
+                        "type": "driver.error",
+                        "error": {
+                            "code": "pending_tool_results_expected",
+                            "message": "delegated calls are pending; send tool_results before the next prompt",
+                        },
+                    }
+                )
+                continue
+            last = run_turn(msg["text"], None)
+            continue
+        if mtype == "tool_results":
+            if want != "results":
+                renderer.emit(
+                    {
+                        "type": "driver.error",
+                        "error": {
+                            "code": "no_pending_calls",
+                            "message": "tool_results arrived with no delegated calls pending",
+                        },
+                    }
+                )
+                continue
+            resolved = resolve_pending_results(pending, msg.get("results"))
+            last = run_turn(None, resolved)
 
 
 # --------------------------------------------------------------------------- REPL
@@ -536,35 +758,29 @@ def _repl_loop(
 
 
 # --------------------------------------------------------------------------- main
-def _main(argv: Optional[list[str]]) -> int:
-    parser = _build_parser()
-    ns = parser.parse_args(argv)
-    if ns.print_mode and (ns.json_mode or ns.jsonl_mode):
-        raise UsageError("--print cannot be combined with --json or --jsonl")
-    if ns.json_mode and ns.jsonl_mode:
-        raise UsageError("--json and --jsonl are mutually exclusive")
+def _load_tool_results(path_str: str) -> dict[str, Any]:
+    path = Path(path_str).expanduser()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"cannot read --tool-results {path_str!r}: {exc}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise UsageError(f"--tool-results {path_str!r} is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise UsageError("--tool-results must be a JSON object keyed by call id")
+    for key in data:
+        if not isinstance(key, str) or not key:
+            raise UsageError("--tool-results keys must be non-empty call ids")
+    return data
 
-    cfg = resolve_config(ns)
-    prompt_text, repl_mode = _collect_prompt(ns, cfg)
 
-    ws = Workspace(cfg.cwd, allow_outside=cfg.allow_outside)
-    shell_spec = resolve_shell(cfg.shell)
-    client = OpenAIClient(
-        cfg.base_url,
-        cfg.api_key,
-        cfg.model,
-        request_timeout=cfg.request_timeout,
-    )
+def _build_agent(
+    cfg: Config, ws: Workspace, shell_spec: ShellSpec, registry: ToolRegistry, client: OpenAIClient
+):
     approval = ApprovalPolicy(cfg.approval, color=cfg.color)
-    context = ToolContext(
-        workspace=ws,
-        shell=shell_spec,
-        max_output=cfg.max_tool_output,
-        shell_timeout=cfg.shell_timeout,
-    )
-    registry = ToolRegistry(context, tools_mode=cfg.tools)
     system_prompt = build_system_prompt(cfg, ws, shell_spec, registry)
-
     store, session_name, state, history, notes = _setup_session(cfg, ws)
     if notes:
         sys.stderr.write(
@@ -572,10 +788,9 @@ def _main(argv: Optional[list[str]]) -> int:
             f"{len(notes)} state_unknown tool result(s)\n"
         )
         sys.stderr.flush()
-
     mode = (
         "jsonl"
-        if cfg.jsonl_mode
+        if cfg.drive or cfg.jsonl_mode
         else "json"
         if cfg.json_mode
         else "print"
@@ -601,10 +816,69 @@ def _main(argv: Optional[list[str]]) -> int:
         emit=renderer.emit,
         save_callback=_make_save_callback(store, state),
     )
+    return agent, renderer, store, state, session_name
+
+
+def _main(argv: Optional[list[str]]) -> int:
+    parser = _build_parser()
+    ns = parser.parse_args(argv)
+    if ns.print_mode and (ns.json_mode or ns.jsonl_mode):
+        raise UsageError("--print cannot be combined with --json or --jsonl")
+    if ns.json_mode and ns.jsonl_mode:
+        raise UsageError("--json and --jsonl are mutually exclusive")
+    if ns.drive and (ns.print_mode or ns.json_mode):
+        raise UsageError("--drive always speaks the jsonl event protocol; --print/--json cannot be used with it")
+
+    cfg = resolve_config(ns)
+    prompt_text, repl_mode = _collect_prompt(ns, cfg)
+
+    ws = Workspace(cfg.cwd, allow_outside=cfg.allow_outside)
+    shell_spec = resolve_shell(cfg.shell)
+    client = OpenAIClient(
+        cfg.base_url,
+        cfg.api_key,
+        cfg.model,
+        request_timeout=cfg.request_timeout,
+    )
+    context = ToolContext(
+        workspace=ws,
+        shell=shell_spec,
+        max_output=cfg.max_tool_output,
+        shell_timeout=cfg.shell_timeout,
+    )
+    policy = ToolPolicy(cfg.tools, overrides=cfg.tool_owners)
+    registry = ToolRegistry(context, tools_mode=cfg.tools, policy=policy)
+
+    agent, renderer, store, state, session_name = _build_agent(
+        cfg, ws, shell_spec, registry, client
+    )
+
+    if cfg.drive:
+        first: Optional[RunResult] = None
+        if cfg.tool_results:
+            supplied = _load_tool_results(cfg.tool_results)
+            pending = list((state or {}).get("pending_tool_calls") or [])
+            resolved = resolve_pending_results(
+                [c for c in pending if isinstance(c, str)], supplied
+            )
+            if resolved:
+                first = _execute_turn(
+                    agent, renderer, cfg, ws, session_name, None, delegate_results=resolved
+                )
+                _persist_pending(store, state, first)
+        return _drive_loop(
+            agent, renderer, cfg, ws, store, state, session_name,
+            None if first is not None else prompt_text,
+            initial=first,
+        )
+
+    if cfg.tool_results and not cfg.drive:
+        raise UsageError("--tool-results requires --drive")
 
     if repl_mode:
         return _repl_loop(agent, renderer, cfg, ws, session_name)
     result = _execute_turn(agent, renderer, cfg, ws, session_name, prompt_text or "")
+    _persist_pending(store, state, result)
     return result.exit_code
 
 

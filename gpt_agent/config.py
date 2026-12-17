@@ -33,7 +33,8 @@ DEFAULT_MAX_CONTEXT_CHARS = 800_000
 VALID_EFFORTS = ("low", "medium", "high", "none")
 VALID_APPROVAL = ("ask", "deny", "allow")
 VALID_SHELL = ("auto", "cmd", "powershell", "bash")
-VALID_TOOLS = ("all", "readonly", "none")
+VALID_TOOLS = ("all", "readonly", "none", "delegated", "delegate")
+VALID_TOOL_OWNERS = ("local", "delegate", "deny")
 VALID_COLOR = ("auto", "always", "never")
 
 # Keys accepted in config.toml (top level and inside [profiles.NAME]).
@@ -53,6 +54,7 @@ CONFIG_KEYS = frozenset(
         "approval",
         "shell",
         "tools",
+        "tool_owners",
         "color",
         "stream",
     }
@@ -95,6 +97,9 @@ class Config:
     approval: str
     shell: str
     tools: str
+    tool_owners: dict[str, str]
+    drive: bool
+    tool_results: Optional[str]
     color: str
     stream: bool
     print_mode: bool
@@ -169,6 +174,22 @@ def _as_choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     return value
 
 
+def _validate_tool_owners(raw: Any, where: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise UsageError(f"tool_owners in {where} must be a table")
+    out: dict[str, str] = {}
+    for name, owner in raw.items():
+        if not isinstance(name, str) or not name:
+            raise UsageError(f"tool_owners keys in {where} must be tool names")
+        if owner not in VALID_TOOL_OWNERS:
+            raise UsageError(
+                f"tool_owners.{name} in {where} must be one of "
+                f"{', '.join(VALID_TOOL_OWNERS)}, got {owner!r}"
+            )
+        out[name] = owner
+    return out
+
+
 def validate_base_url(url: Any, allow_insecure_http: bool) -> str:
     if not isinstance(url, str) or not url.strip():
         raise UsageError("base_url must be a non-empty string")
@@ -198,6 +219,10 @@ def resolve_config(ns: Any) -> Config:
         raise UsageError(f"[profiles] in {config_path} must be a table")
 
     settings: dict[str, Any] = {k: table[k] for k in CONFIG_KEYS if k in table}
+    owners: dict[str, str] = {}
+    raw_owners = table.get("tool_owners")
+    if raw_owners is not None:
+        owners.update(_validate_tool_owners(raw_owners, str(config_path)))
     profile_name = getattr(ns, "profile", None)
     if profile_name:
         if not isinstance(profiles, dict) or profile_name not in profiles:
@@ -208,6 +233,9 @@ def resolve_config(ns: Any) -> Config:
             raise UsageError(f"profile {profile_name!r} must be a table")
         _check_unknown_keys(profile_table, f"profile {profile_name!r}", CONFIG_KEYS)
         settings.update(profile_table)
+        profile_owners = profile_table.get("tool_owners")
+        if profile_owners is not None:
+            owners.update(_validate_tool_owners(profile_owners, f"profile {profile_name!r}"))
 
     env = os.environ
     if env.get("MODELFLARE_API_KEY"):
@@ -244,6 +272,15 @@ def resolve_config(ns: Any) -> Config:
         if getattr(ns, "approval", None) not in (None, "allow"):
             raise UsageError("--yes conflicts with --approval " + str(ns.approval))
         settings["approval"] = "allow"
+    for spec in getattr(ns, "tool_owner", None) or []:
+        name, sep, owner = spec.partition("=")
+        if not sep or not name or not owner:
+            raise UsageError(f"--tool-owner expects NAME=OWNER, got {spec!r}")
+        if owner not in VALID_TOOL_OWNERS:
+            raise UsageError(
+                f"--tool-owner owner must be one of {', '.join(VALID_TOOL_OWNERS)}, got {owner!r}"
+            )
+        owners[name] = owner
 
     allow_insecure_http = bool(getattr(ns, "allow_insecure_http", None))
     base_url = validate_base_url(settings.get("base_url", DEFAULT_BASE_URL), allow_insecure_http)
@@ -297,6 +334,9 @@ def resolve_config(ns: Any) -> Config:
         approval=_as_choice("approval", settings.get("approval", "ask"), VALID_APPROVAL),
         shell=_as_choice("shell", settings.get("shell", "auto"), VALID_SHELL),
         tools=_as_choice("tools", settings.get("tools", "all"), VALID_TOOLS),
+        tool_owners=owners,
+        drive=bool(getattr(ns, "drive", None)),
+        tool_results=getattr(ns, "tool_results", None),
         color=_as_choice("color", settings.get("color", "auto"), VALID_COLOR),
         stream=_as_bool("stream", settings.get("stream", True)),
         print_mode=bool(getattr(ns, "print_mode", None)),
