@@ -708,6 +708,8 @@ def _repl_loop(
     *,
     stdin: Optional[TextIO] = None,
     err: Optional[TextIO] = None,
+    store: Optional[SessionStore] = None,
+    state: Optional[dict[str, Any]] = None,
 ) -> int:
     stdin = stdin if stdin is not None else sys.stdin
     err = err if err is not None else sys.stderr
@@ -722,8 +724,29 @@ def _repl_loop(
     err.write("\n".join(banner) + "\n\n")
     err.flush()
 
+    pending: list[dict[str, Any]] = []
+
+    def show_pending(result: RunResult) -> None:
+        for call in result.pending_tool_calls:
+            args = call.get("arguments_json")
+            target = call.get("target") or ""
+            err.write(f"  delegated {call.get('name')} {target}".rstrip() + "\n")
+            if call.get("preview"):
+                err.write(f"  preview: {json.dumps(call['preview'], ensure_ascii=False)[:300]}\n")
+            if args is not None:
+                err.write(f"  args: {json.dumps(args, ensure_ascii=False)[:300]}\n")
+            err.write(f"  id: {call.get('id')}\n")
+        err.write(
+            '  Reply with a JSON object {"<call id>": <result>, ...} (or \'skip\' to record '
+            "delegate_no_result), then Enter.\n"
+        )
+        err.flush()
+
     while True:
-        err.write(pal.bold("gpt-agent> "))
+        if pending:
+            err.write(pal.bold("delegate results> "))
+        else:
+            err.write(pal.bold("gpt-agent> "))
         err.flush()
         try:
             line = stdin.readline()
@@ -738,13 +761,43 @@ def _repl_loop(
         text = line.strip()
         if not text:
             continue
+        if pending:
+            try:
+                if text == "skip":
+                    results: dict[str, Any] = {}
+                else:
+                    results = json.loads(text)
+                    if not isinstance(results, dict):
+                        raise ValueError("results must be a JSON object")
+            except ValueError as exc:
+                err.write(f"gpt-agent: expected a JSON object of results: {exc}\n")
+                err.flush()
+                continue
+            try:
+                resolved = resolve_pending_results(
+                    [c.get("id") for c in pending if isinstance(c.get("id"), str)], results
+                )
+                result = _execute_turn(agent, renderer, cfg, ws, session_name, None, delegate_results=resolved)
+                _persist_pending(store, state, result)
+                pending = result.pending_tool_calls if result.status == "delegated" else []
+                if pending:
+                    show_pending(result)
+                err.write("\n")
+                err.flush()
+            except AgentError as exc:
+                err.write(f"gpt-agent: {exc.code}: {exc.message}\n")
+                err.flush()
+            continue
         if text.startswith("/"):
             if _handle_repl_command(text, agent, cfg, session_name, err, pal) == "exit":
                 break
             continue
         try:
-            _execute_turn(agent, renderer, cfg, ws, session_name, text)
-            # Make sure the next prompt starts on a fresh line even for empty answers.
+            result = _execute_turn(agent, renderer, cfg, ws, session_name, text)
+            _persist_pending(store, state, result)
+            if result.status == "delegated":
+                pending = result.pending_tool_calls
+                show_pending(result)
             err.write("\n")
             err.flush()
         except KeyboardInterrupt:
@@ -876,7 +929,7 @@ def _main(argv: Optional[list[str]]) -> int:
         raise UsageError("--tool-results requires --drive")
 
     if repl_mode:
-        return _repl_loop(agent, renderer, cfg, ws, session_name)
+        return _repl_loop(agent, renderer, cfg, ws, session_name, store=store, state=state)
     result = _execute_turn(agent, renderer, cfg, ws, session_name, prompt_text or "")
     _persist_pending(store, state, result)
     return result.exit_code

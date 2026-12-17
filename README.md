@@ -108,6 +108,8 @@ REPL 里输入以 `/` 开头的命令：`/help`、`/exit`、`/quit`、`/clear`�
 
 按工具名单独覆盖：`--tool-owner run_shell=delegate` 或 config.toml 里的 `[tool_owners]`（profile 里写 `[profiles.NAME.tool_owners]` 也行）。
 
+REPL 里同样能接委托：挂起时会把每个调用的参数和 preview 打印出来，下一行输入 `{"c1": {"ok": true}}` 这类 JSON 继续，或者输入 `skip` 记 `delegate_no_result`。
+
 挂起时本轮以退出码 `7` 结束，`--jsonl` 最后一行是 `run.delegated`，里面每个 pending 调用带 `id`、`name`、`arguments_json`、`target`、`preview`（写文件是 unified diff，shell 是完整命令与 cwd）、`owner`、`reason` 和可选的 `validation_error`。主 agent 看到请求后可以原样执行、把命令里的占位符补全、返回脱敏/伪造的结果，或者返回 `{"ok": false, "error": {...}}` 拒绝；返回值就是模型收到的 `tool` 消息内容。
 
 两种交回结果的方式：

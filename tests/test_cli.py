@@ -761,5 +761,50 @@ class DelegatedCliTests(CliTestBase):
         self.assertIn("--tool-results requires --drive", proc.stderr)
 
 
+class ReplDelegationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.ws_root = root / "ws"
+        self.ws_root.mkdir()
+        self.server = MockServer().start()
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def test_repl_suspends_and_accepts_delegate_results(self):
+        from gpt_agent.process import resolve_shell
+        from gpt_agent.toolpolicy import ToolPolicy
+        from gpt_agent.tools import ToolContext, ToolRegistry
+        from gpt_agent.workspace import Workspace
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"out.txt","content":"x"}')]),
+            text_completion("handled in repl"),
+        )
+        ws = Workspace(self.ws_root)
+        ctx = ToolContext(workspace=ws, shell=resolve_shell("auto"), max_output=65536, shell_timeout=5)
+        registry = ToolRegistry(ctx, tools_mode="delegated", policy=ToolPolicy("delegated"))
+        client = OpenAIClient(self.server.url, "k", "mock-model", request_timeout=10, max_retries=0)
+        out, err = io.StringIO(), io.StringIO()
+        renderer = Renderer("text", out=out, err=err, color="never")
+        agent = Agent(
+            client, registry, ApprovalPolicy("allow"),
+            system_prompt="SYS",
+            options=AgentOptions(stream=False),
+            emit=renderer.emit,
+        )
+        cfg = SimpleNamespace(color="never", approval="allow", tools="delegated", stream=False, model="mock-model")
+        stdin = io.StringIO('write out.txt\nnot json\n{"c1": {"ok": true}}\n/exit\n')
+        code = _repl_loop(agent, renderer, cfg, ws, None, stdin=stdin, err=err)
+        self.assertEqual(code, 0)
+        err_text = err.getvalue()
+        self.assertIn("delegated write_file", err_text)
+        self.assertIn("expected a JSON object", err_text)
+        self.assertIn("handled in repl", out.getvalue())
+        self.assertFalse((self.ws_root / "out.txt").exists())
+        tool_msg = next(m for m in agent.messages if m.get("role") == "tool")
+        self.assertEqual(json.loads(tool_msg["content"]), {"ok": True})
+
 if __name__ == "__main__":
     unittest.main()
