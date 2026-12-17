@@ -54,6 +54,28 @@ class ToolPolicyTests(unittest.TestCase):
         with self.assertRaises(UsageError):
             ToolPolicy("all", overrides={"run_shell": "lol"}, read_only_resolver=ALL)
 
+    def test_registry_schemas_follow_policy(self):
+        from gpt_agent.process import resolve_shell
+        from gpt_agent.tools import ToolContext, ToolRegistry
+        from gpt_agent.workspace import Workspace
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = ToolContext(
+                workspace=Workspace(Path(tmp)), shell=resolve_shell("auto"),
+                max_output=65536, shell_timeout=5,
+            )
+            policy = ToolPolicy("delegated", overrides={"read_file": "deny"})
+            registry = ToolRegistry(ctx, tools_mode="delegated", policy=policy)
+            names = sorted(registry.specs)
+            self.assertNotIn("read_file", names)
+            self.assertIn("write_file", names)  # delegated tools are advertised
+            self.assertIn("run_shell", names)
+            call_names = [s["function"]["name"] for s in registry.schemas()]
+            self.assertNotIn("read_file", call_names)
+            from gpt_agent.models import ToolCall
+            self.assertEqual(registry.route(ToolCall(id="c", name="write_file", arguments="{}")).owner, "delegate")
+
 
 if __name__ == "__main__":
     unittest.main()

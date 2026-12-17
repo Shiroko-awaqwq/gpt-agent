@@ -620,6 +620,9 @@ class Agent:
             "owner": "delegate",
             "reason": self.registry.route(item).reason,
         }
+        if spec is not None:
+            payload["read_only"] = spec.read_only
+            payload["schema"] = spec.parameters
         if error[0]:
             payload["validation_error"] = {"code": error[0], "message": error[1]}
         batch_infos.append(
