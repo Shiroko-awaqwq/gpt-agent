@@ -338,6 +338,8 @@ def build_system_prompt(
         "- Call tools to get facts from the machine. Never invent file contents, command output, or test results.\n"
         "- Delegated calls stop the turn; someone else runs them and you continue with the result. "
         "Do not assume a delegated call succeeded until you see its result.\n"
+        "- In delegated commands or file contents, write credentials and host-specific values as "
+        "placeholders like <secret:name> or <host:name>; the main agent can fill or redact them.\n"
         "- If tool calls depend on each other's results, issue them in separate turns; do not batch dependent calls in one response.\n"
         "- Read a file before editing it. Use edit_file for localized changes and write_file for new files or full rewrites.\n"
         "- If a tool returns an error, read the message and adjust. Do not repeat the exact same failing call.\n"

@@ -60,7 +60,7 @@ gpt-agent --version
 | 会话 | `--session NAME` 持久化、`--continue` 续聊；崩溃恢复不会重放未知状态的工具调用 |
 | Windows 适配 | UTF-8 控制台、Windows ANSI、cmd / PowerShell / Git Bash 可选、超时杀进程树、NUL `isatty` 怪癖处理 |
 | 健壮性 | 流式 tool_calls 分片拼装、严格参数校验、超长输出 head+tail 截断、循环检测、流式/响应字节上限 |
-| 测试 | 228 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
+| 测试 | 268 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
 
 ### 常用示例
 
@@ -371,7 +371,7 @@ gpt-agent/
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -t . -v      # 228 个测试，约 30–45 秒
+python -m unittest discover -s tests -t . -v      # 268 个测试，约 15 秒
 python -m compileall -q gpt_agent
 ```
 

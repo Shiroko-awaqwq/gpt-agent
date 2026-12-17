@@ -20,23 +20,8 @@ from .models import (
     UserQuit,
 )
 from .protocol import strict_json_loads, turn_to_message
+from .session import STATE_UNKNOWN_CONTENT
 from .tools import ToolRegistry
-
-STATE_UNKNOWN_CONTENT = json.dumps(
-    {
-        "ok": False,
-        "error": {
-            "code": "state_unknown",
-            "message": (
-                "The session was interrupted before this tool call's result was recorded. "
-                "The tool may or may not have run, or the call was handed to the main agent "
-                "and its result was never recorded; verify the current state before trying again."
-            ),
-        },
-    },
-    ensure_ascii=False,
-    separators=(",", ":"),
-)
 
 # A delegate handler receives the pending calls of a suspended turn and returns
 # a mapping call_id -> result (a string, or a JSON-able object). It may block

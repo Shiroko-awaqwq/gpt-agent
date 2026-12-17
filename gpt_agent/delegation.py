@@ -115,10 +115,6 @@ def resolve_pending_results(
     return out
 
 
-def unreceived_pending(pending_ids: list[str], results: dict[str, Any]) -> list[str]:
-    return [call_id for call_id in pending_ids if call_id not in results]
-
-
 def unknown_results_after_eof(pending_ids: list[str]) -> dict[str, Any]:
     """When the driver goes away with calls pending, record state_unknown."""
     return {call_id: STATE_UNKNOWN_CONTENT for call_id in pending_ids}
@@ -127,15 +123,3 @@ def unknown_results_after_eof(pending_ids: list[str]) -> dict[str, Any]:
 def summarize_delegation(pending: list[dict[str, Any]]) -> str:
     names = ", ".join(str(p.get("name", "?")) for p in pending)
     return f"{len(pending)} delegated call(s): {names}"
-
-
-# ------------------------------------------------------------------- driver flag
-def is_driver_message(line: str) -> bool:
-    text = line.strip()
-    if not text.startswith("{"):
-        return False
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return False
-    return isinstance(data, dict) and data.get("type") in ("tool_results", "prompt", "cancel")
