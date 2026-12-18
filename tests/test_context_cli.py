@@ -273,6 +273,36 @@ class ContextCliTests(ContextCliBase):
         self.assertEqual(proc.returncode, 0)
 
 
+    def test_edited_context_is_used_by_next_run(self):
+        server = MockServer().start()
+        try:
+            server.script(text_completion("answer"))
+            self.write_session("s", SIMPLE)
+            env = self.env({
+                "MODELFLARE_BASE_URL": server.url,
+                "MODELFLARE_API_KEY": "test-key",
+            })
+            edit = subprocess.run(
+                [sys.executable, "-m", "gpt_agent", "context", "set-content",
+                 "--session", "s", "--index", "0", "--content", "edited hello"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env,
+            )
+            self.assertEqual(edit.returncode, 0, edit.stderr)
+            proc = subprocess.run(
+                [sys.executable, "-m", "gpt_agent", "--cwd", str(self.workspace),
+                 "--color", "never", "--session", "s", "--continue", "--print", "next"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            sent = server.requests[0]["body"]["messages"]
+            self.assertEqual(
+                [(m["role"], m["content"]) for m in sent if m["role"] != "system"],
+                [("user", "edited hello"), ("assistant", "hi"), ("user", "next")],
+            )
+        finally:
+            server.stop()
+
+
 class ContextSystemPromptRunTests(ContextCliBase):
     def test_session_system_prompt_override_used_by_run(self):
         server = MockServer().start()
