@@ -113,6 +113,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  git diff | gpt-agent --print \"review this diff for bugs\"\n"
             "  gpt-agent --yes --session demo \"refactor src/app.py\"\n"
             "  gpt-agent --continue \"now run the tests\"\n"
+            "  gpt-agent context list --session demo             # machine JSON\n"
+            "  gpt-agent sessions                                # list saved sessions as JSON\n"
             "  gpt-agent            # interactive REPL\n"
         ),
     )
@@ -1087,6 +1089,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args and args[0] == "context":
         from .context_cli import main as context_main
         return context_main(args[1:])
+    if args and args[0] == "sessions":
+        from .sessions_cli import main as sessions_main
+        return sessions_main(args[1:])
     try:
         return _main(args)
     except SystemExit as exc:  # argparse --help / --version / usage errors

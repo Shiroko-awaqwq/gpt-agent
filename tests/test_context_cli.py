@@ -17,8 +17,8 @@ class ContextCliBase(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
         self.home.mkdir()
-        self.sessions = self.home / "sessions"
-        self.sessions.mkdir()
+        self.sessions_dir = self.home / "sessions"
+        self.sessions_dir.mkdir()
         self.workspace = self.root / "ws"
         self.workspace.mkdir()
 
@@ -52,12 +52,12 @@ class ContextCliBase(unittest.TestCase):
         }
         if system_prompt is not None:
             state["system_prompt"] = system_prompt
-        path = self.sessions / f"{name}.json"
+        path = self.sessions_dir / f"{name}.json"
         path.write_text(json.dumps(state), encoding="utf-8")
         return path
 
     def read_session(self, name):
-        return json.loads((self.sessions / f"{name}.json").read_text(encoding="utf-8"))
+        return json.loads((self.sessions_dir / f"{name}.json").read_text(encoding="utf-8"))
 
     def ctx(self, *args, input_text=None):
         kwargs = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
@@ -296,6 +296,48 @@ class ContextSystemPromptRunTests(ContextCliBase):
             self.assertEqual(users, ["hello", "next"])
         finally:
             server.stop()
+
+
+class SessionsCliTests(ContextCliBase):
+    def sessions_list(self, *args):
+        proc = subprocess.run(
+            [sys.executable, "-m", "gpt_agent", "sessions", *args],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=30, env=self.env(),
+        )
+        payload = json.loads(proc.stdout) if proc.stdout.strip() else None
+        return proc, payload
+
+    def test_lists_sessions_newest_first(self):
+        self.write_session("old", SIMPLE)
+        self.write_session("new", SIMPLE)
+        # bump updated_at on "new"
+        path = self.sessions_dir / "new.json"
+        state = json.loads(path.read_text())
+        state["updated_at"] = "2026-02-02T00:00:00Z"
+        path.write_text(json.dumps(state))
+        proc, payload = self.sessions_list()
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["sessions"][0]["session"], "new")
+        self.assertEqual(payload["sessions"][0]["messages"], 2)
+
+    def test_single_session_and_errors(self):
+        self.write_session("s", SIMPLE)
+        proc, payload = self.sessions_list("--session", "s")
+        self.assertEqual(payload["session"]["revision"], 0)
+        proc, payload = self.sessions_list("--session", "missing")
+        self.assertEqual(proc.returncode, 5)
+        self.assertEqual(payload["error"]["code"], "session_error")
+
+    def test_workspace_filter(self):
+        self.write_session("s", SIMPLE)
+        other = self.root / "other"
+        other.mkdir()
+        proc, payload = self.sessions_list("--workspace", str(other))
+        self.assertEqual(payload["count"], 0)
+        proc, payload = self.sessions_list("--workspace", str(self.workspace))
+        self.assertEqual(payload["count"], 1)
 
 
 if __name__ == "__main__":

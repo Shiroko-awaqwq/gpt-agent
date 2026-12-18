@@ -172,6 +172,18 @@ gpt-agent context insert --session new --create --index 0 --role user --content 
 
 修改前会校验 transcript 结构（tool_calls 和对应 tool 消息必须配对，挂起的调用除外），失败时原文件不动；写入使 `revision` 加一，可加 `--expect-revision N` 防并发覆盖。`system` 写入会话级提示覆盖，运行时会替代默认系统提示（显式 `--system-file` 优先）。`--drive` 模式下还可在 stdin 发 `{"type": "context", "op": "...", "args": {...}}`（或 `ops` 批量、`req` 配对）实时改正在运行的上下文，回应 `context.result` 事件；`AgentDriver.context()` / `context_ops()` 已封装。细节见 [agent.md](agent.md)。
 
+## 列出会话
+
+`gpt-agent sessions` 同样是纯 JSON：列出已保存会话（按 `updated_at` 倒序），方便 agent 先发现名字再用 `context` / `--continue`：
+
+```bash
+gpt-agent sessions                          # {"ok":true,"count":2,"sessions":[...]}
+gpt-agent sessions --workspace /path/to/ws  # 只列绑定到该 workspace 的
+gpt-agent sessions --session demo           # 单个会话详情
+```
+
+每项含 `session` `workspace` `model` `revision` `messages` `pending_tool_calls` `system_prompt`（是否有会话级覆盖）`created_at` `updated_at`。
+
 ## 输出协议与退出码
 
 | 模式 | stdout | stderr |
