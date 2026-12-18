@@ -184,6 +184,19 @@ gpt-agent sessions --session demo           # 单个会话详情
 
 每项含 `session` `workspace` `model` `revision` `messages` `pending_tool_calls` `system_prompt`（是否有会话级覆盖）`created_at` `updated_at`。
 
+## 能力发现
+
+`gpt-agent capabilities` 给外部 agent 列出可用工具及其 owner，纯 JSON：
+
+```bash
+gpt-agent capabilities                       # 当前配置下的工具、owner、是否可见
+gpt-agent capabilities --tools delegated     # 指定模式
+gpt-agent capabilities --tool-owner run_shell=delegate --schema
+gpt-agent capabilities --custom-tools tools.json --schema
+```
+
+输出 `{"ok":true,"mode":"...","workspace":"...","tools":[{"name","owner","visible","read_only","reason", ...}]}`，加 `--schema` 时附 `description` 和 `parameters`。不需要 API key。
+
 ## 输出协议与退出码
 
 | 模式 | stdout | stderr |

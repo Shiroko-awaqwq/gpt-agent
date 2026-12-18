@@ -140,6 +140,8 @@ gpt-agent --tools delegated --session s --continue --drive --tool-results result
 
 发现会话用 `gpt-agent sessions [--workspace PATH] [--session NAME]`，也是纯 JSON（`{"ok":true,"count":N,"sessions":[{session,workspace,model,revision,messages,pending_tool_calls,system_prompt,created_at,updated_at}]}`）。
 
+可用性发现：`gpt-agent capabilities [--tools MODE] [--tool-owner NAME=OWNER] [--custom-tools FILE] [--schema]` 输出 `{"ok":true,"mode":...,"tools":[{name,owner,visible,read_only,reason,description,parameters}]}`，不需要 API key。
+
 这个 CLI 是给 agent 用的，不是所见即所得的：`context` 子命令的 stdout **永远是单个 JSON 对象**，成功失败都一样，没有颜色、没有交互提问，错误也是 JSON。
 
 ```bash

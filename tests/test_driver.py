@@ -253,6 +253,23 @@ class DriverContextTests(DriverHarness):
         sent = self.server.requests[1]["body"]["messages"]
         self.assertEqual(sent[0], {"role": "system", "content": "CUSTOM"})
 
+    def test_context_helper_methods(self):
+        self.server.script(text_completion("ok"))
+        driver = self.make()
+        driver.turn("hi")
+        listed = driver.context_list()
+        self.assertEqual(listed["count"], 2)
+        shown = driver.context_show(0)
+        self.assertEqual(shown["message"]["content"], "hi")
+        changed = driver.context_set_content(0, "changed")
+        self.assertTrue(changed["ok"])
+        inserted = driver.context_insert(2, role="user", content="next")
+        self.assertEqual(inserted["count"], 3)
+        deleted = driver.context_delete(index=2)
+        self.assertEqual(deleted["count"], 2)
+        cleared = driver.context_clear()
+        self.assertEqual(cleared["count"], 0)
+
     def test_context_edit_can_resolve_pending_delegation(self):
         self.server.script(
             tool_completion([("c1", "write_file", '{"path":"x","content":"y"}')]),

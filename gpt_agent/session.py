@@ -190,7 +190,7 @@ class SessionStore:
             return state, []
         repaired, notes = repair_incomplete(messages, pending_ids)
         state["messages"] = repaired
-        if notes or pending_ids:
+        if notes:
             # Persist the repair so the recovered transcript is stable across reloads.
             self.save(state)
         return state, notes

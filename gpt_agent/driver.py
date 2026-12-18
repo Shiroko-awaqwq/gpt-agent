@@ -178,6 +178,28 @@ class AgentDriver:
             args["end"] = end
         return self.context("list", args)
 
+    def context_show(self, index: int) -> dict[str, Any]:
+        return self.context("show", {"index": index})
+
+    def context_set_content(self, index: int, content: str) -> dict[str, Any]:
+        return self.context("set_content", {"index": index, "content": content})
+
+    def context_insert(self, index: int, *, role: str = "user", content: str) -> dict[str, Any]:
+        return self.context("insert", {"index": index, "role": role, "content": content})
+
+    def context_delete(self, *, index: Optional[int] = None, start: Optional[int] = None, end: Optional[int] = None) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if index is not None:
+            args["index"] = index
+        if start is not None:
+            args["start"] = start
+        if end is not None:
+            args["end"] = end
+        return self.context("delete", args)
+
+    def context_clear(self) -> dict[str, Any]:
+        return self.context("clear", {})
+
     def _wait_for_result(self, request_id: int) -> dict[str, Any]:
         while True:
             event = self.read_event()

@@ -208,8 +208,12 @@ def validate_base_url(url: Any, allow_insecure_http: bool) -> str:
     return url.rstrip("/")
 
 
-def resolve_config(ns: Any) -> Config:
-    """Turn an argparse Namespace (defaults must be None) into a validated Config."""
+def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
+    """Turn an argparse Namespace (defaults must be None) into a validated Config.
+
+    ``require_api_key=False`` lets machine-only operations (context editing,
+    capability listing) build a Config without a model credential.
+    """
     home = home_dir()
     config_path = Path(ns.config).expanduser() if getattr(ns, "config", None) else home / "config.toml"
     table = _load_toml(config_path)
@@ -294,7 +298,7 @@ def resolve_config(ns: Any) -> Config:
     allow_insecure_http = bool(getattr(ns, "allow_insecure_http", None))
     base_url = validate_base_url(settings.get("base_url", DEFAULT_BASE_URL), allow_insecure_http)
     api_key = settings.get("api_key", "")
-    if not isinstance(api_key, str) or not api_key.strip():
+    if require_api_key and (not isinstance(api_key, str) or not api_key.strip()):
         raise UsageError("no API key: set MODELFLARE_API_KEY or put api_key in the config file")
     model = settings.get("model", DEFAULT_MODEL)
     if not isinstance(model, str) or not model.strip():

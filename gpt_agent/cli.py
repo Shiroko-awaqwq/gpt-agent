@@ -1092,6 +1092,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args and args[0] == "sessions":
         from .sessions_cli import main as sessions_main
         return sessions_main(args[1:])
+    if args and args[0] == "capabilities":
+        from .capabilities_cli import main as capabilities_main
+        return capabilities_main(args[1:])
     try:
         return _main(args)
     except SystemExit as exc:  # argparse --help / --version / usage errors
