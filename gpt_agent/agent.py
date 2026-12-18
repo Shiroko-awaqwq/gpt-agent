@@ -149,6 +149,7 @@ class Agent:
         self.registry = registry
         self.approval = approval
         self.system_prompt = system_prompt
+        self.default_system_prompt = system_prompt
         self.options = options or AgentOptions()
         self.messages: list[dict[str, Any]] = list(history or [])
         self.emit = emit or (lambda event: None)

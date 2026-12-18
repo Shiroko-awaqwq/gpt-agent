@@ -136,6 +136,43 @@ gpt-agent --tools delegated --session s --continue --drive --tool-results result
 
 `--tool-results` 只能在 `--drive` 下用；缺少的结果 id 会补 `delegate_no_result`，和常驻模式的语义一致。
 
+## 编辑上下文：`context` 命令与 drive 控制消息
+
+这个 CLI 是给 agent 用的，不是所见即所得的：`context` 子命令的 stdout **永远是单个 JSON 对象**，成功失败都一样，没有颜色、没有交互提问，错误也是 JSON。
+
+```bash
+# 查看
+gpt-agent context list --session work                # 摘要（index/role/preview/tool_calls）
+gpt-agent context list --session work --full          # 带完整 message
+gpt-agent context show --session work --index 2
+gpt-agent context system --session work               # 查看会话级系统提示覆盖
+# 修改（--expect-revision 可选，防并发覆盖）
+gpt-agent context set-content --session work --index 2 --content '…'
+gpt-agent context set-content --session work --index 2 --content-file reply.txt
+gpt-agent context insert --session work --index 1 --role user --content '…'
+gpt-agent context delete --session work --start 3 --end 5
+gpt-agent context clear --session work
+gpt-agent context system --session work --content '你是一个简洁的助手'   # 覆盖系统提示
+gpt-agent context system --session work --clear
+gpt-agent context apply --session work --ops-file ops.json              # 原子批处理
+gpt-agent context insert --session new --create --index 0 --role user --content 'hi'
+```
+
+所有写操作在落盘前按 chat-completions 结构校验：`assistant.tool_calls` 后面必须紧跟对应的 `tool` 消息（处于 `pending_tool_calls` 的除外），不会留下孤立 `tool` 或重复结果，违反时拒绝并且**不改文件**。每次成功写入 `revision` 加一，响应里带新 `revision`；`--expect-revision` 不匹配时报 `revision_conflict` 并带当前 revision。只读命令（`list`/`show`/不带参数的 `system`）不写文件、不动 revision。`delete` 删掉挂起调用会把对应 id 从 `pending_tool_calls` 里去掉；插入匹配的 `tool` 结果也会把它移出 pending。`system` 的覆盖存在会话 `system_prompt` 字段里，下次运行用它替代默认提示（命令行显式 `--system-file` 仍然优先）。
+
+错误码都在 JSON 的 `error.code` 里：`usage_error`（2）、`session_error`（5）、`invalid_argument` / `invalid_index` / `invalid_range` / `unknown_op` / `invalid_role` / `invalid_content` / `missing_tool_result` / `orphan_tool_message` / `duplicate_tool_result` / `revision_conflict`（2）。
+
+在 `--drive` 常驻进程里，主 agent 还可以在回合之间通过 stdin 发控制消息，直接改**正在运行**的上下文（下一次模型请求立即生效，同时写回 session）：
+
+```json
+{"type":"context","req":1,"op":"set_content","args":{"index":2,"content":"脱敏后的内容"}}
+{"type":"context","req":2,"op":"list"}
+{"type":"context","req":3,"op":"system","args":{"content":"更严格的提示"}}
+{"type":"context","req":4,"ops":[{"op":"insert","index":1,"role":"user","content":"提示"},{"op":"list"}]}
+```
+
+孩子（gpt-agent）回 `{"type":"context.result","req":1,"ok":true,"op":"set_content","revision":3,...}`；失败时 `ok:false` 带同样结构的 `error`。`req` 原样回显，方便配对（`AgentDriver.context()` 和 `context_ops()` 已封装）。编辑掉挂起调用后该轮挂起状态解除，可以直接发下一个 `prompt`。
+
 ## 失败、中断与恢复
 
 - 进程在挂起时被主 agent 关掉、stdin EOF：所有挂起调用记为 `state_unknown` 的 `tool` 结果，然后正常结束。不重试，不假装成功。

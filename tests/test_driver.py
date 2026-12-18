@@ -12,7 +12,7 @@ from tests.mock_server import MockServer, text_completion, tool_completion
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-class DriverTests(unittest.TestCase):
+class DriverHarness(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -45,6 +45,8 @@ class DriverTests(unittest.TestCase):
         self.proc = AgentDriver(argv, env=env, timeout=timeout, on_event=on_event)
         return self.proc.start()
 
+
+class DriverTests(DriverHarness):
     def test_delegated_turn_round_trip(self):
         self.server.script(
             tool_completion([("c1", "write_file", '{"path":"out.txt","content":"secret"}')]),
@@ -168,6 +170,109 @@ class DriverTests(unittest.TestCase):
         turn = driver.turn("again")
         self.assertEqual(turn.kind, "completed")
         self.assertEqual(turn.event["answer"], "still here")
+
+
+class DriverContextTests(DriverHarness):
+    def test_context_list_show_and_edit_live(self):
+        self.server.script(text_completion("first answer"), text_completion("second answer"))
+        driver = self.make()
+        turn = driver.turn("hello")
+        self.assertEqual(turn.kind, "completed")
+        listed = driver.context("list")
+        self.assertEqual(listed["op"], "list")
+        self.assertEqual(listed["count"], 2)
+        self.assertEqual(listed["messages"][0]["preview"], "hello")
+        shown = driver.context("show", {"index": 0})
+        self.assertEqual(shown["message"]["content"], "hello")
+
+        edited = driver.context("set_content", {"index": 0, "content": "edited hello"})
+        self.assertTrue(edited["ok"])
+        self.assertGreaterEqual(edited["revision"], 1)
+
+        # the next model request sees the edited context
+        turn2 = driver.turn("second")
+        self.assertEqual(turn2.kind, "completed")
+        sent = self.server.requests[1]["body"]["messages"]
+        self.assertEqual(sent[1]["content"], "edited hello")
+
+    def test_context_insert_and_delete(self):
+        self.server.script(text_completion("one"), text_completion("two"))
+        driver = self.make()
+        driver.turn("hi")
+        inserted = driver.context("insert", {"index": 1, "role": "user", "content": "injected"})
+        self.assertTrue(inserted["ok"])
+        self.assertEqual(inserted["count"], 3)
+        deleted = driver.context("delete", {"index": 1})
+        self.assertEqual(deleted["count"], 2)
+        after = driver.context("list")
+        self.assertEqual(after["count"], 2)
+
+    def test_context_validation_error_is_returned_not_raised(self):
+        self.server.script(text_completion("ok"), text_completion("still alive"))
+        driver = self.make()
+        driver.turn("hi")
+        bad = driver.context("show", {"index": 99})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "invalid_index")
+        self.assertEqual(bad["req"], 1)  # first context request in this process
+        turn = driver.turn("still alive")
+        self.assertEqual(turn.kind, "completed")
+
+    def test_context_ops_batch_is_atomic(self):
+        self.server.script(text_completion("hello world"))
+        driver = self.make()
+        driver.turn("hi")
+        before = driver.context("list", {"full": True})
+        result = driver.context_ops([
+            {"op": "set_content", "index": 0, "content": "changed"},
+            {"op": "delete", "index": 99},
+        ])
+        self.assertFalse(result["ok"])
+        after = driver.context("list", {"full": True})
+        self.assertEqual(before["messages"][0]["message"]["content"], after["messages"][0]["message"]["content"])
+
+    def test_context_batch_success(self):
+        self.server.script(text_completion("a"))
+        driver = self.make()
+        driver.turn("hi")
+        result = driver.context_ops([
+            {"op": "set_content", "index": 1, "content": "B"},
+            {"op": "list"},
+        ])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["results"][-1]["messages"][1]["preview"], "B")
+
+    def test_context_system_prompt_updates_live_and_saved(self):
+        self.server.script(text_completion("a"), text_completion("b"))
+        driver = self.make()
+        driver.turn("hi")
+        result = driver.context("system", {"content": "CUSTOM"})
+        self.assertEqual(result["system_prompt"], "CUSTOM")
+        turn = driver.turn("again")
+        self.assertEqual(turn.kind, "completed")
+        sent = self.server.requests[1]["body"]["messages"]
+        self.assertEqual(sent[0], {"role": "system", "content": "CUSTOM"})
+
+    def test_context_edit_can_resolve_pending_delegation(self):
+        self.server.script(
+            tool_completion([("c1", "write_file", '{"path":"x","content":"y"}')]),
+            text_completion("after edit"),
+        )
+        driver = self.make()
+        turn = driver.turn("write")
+        self.assertEqual(turn.kind, "delegated")
+        # main agent decides to drop the pending call by editing the context
+        listed = driver.context("list")
+        self.assertEqual(listed["pending_tool_calls"], ["c1"])
+        # delete the assistant tool_calls message (index 1): pending drops too
+        deleted = driver.context("delete", {"index": 1})
+        self.assertTrue(deleted["ok"])
+        listed = driver.context("list")
+        self.assertEqual(listed["pending_tool_calls"], [])
+        # now a prompt is accepted again
+        turn2 = driver.turn("continue without it")
+        self.assertEqual(turn2.kind, "completed")
+        self.assertEqual(turn2.event["answer"], "after edit")
 
 
 if __name__ == "__main__":

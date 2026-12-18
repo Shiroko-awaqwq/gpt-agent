@@ -26,6 +26,7 @@ from .models import (
     UsageError,
 )
 from .process import ShellSpec, resolve_shell
+from .context_edit import ContextError, apply_op, apply_ops
 from .delegation import (
     PROTOCOL_VERSION,
     DriverError,
@@ -530,6 +531,103 @@ def _pending_result_map(
     return resolve_pending_results(ids, results)
 
 
+def _control_event_result(req: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    event: dict[str, Any] = {"type": "context.result"}
+    if req is not None:
+        event["req"] = req
+    event.update(payload)
+    return event
+
+
+def _op_is_mutation(op: Any, args: dict[str, Any]) -> bool:
+    """Read-only context ops (list/show/system-without-content) are not saved."""
+    if op in ("list", "show"):
+        return False
+    if op == "system":
+        return "content" in args or bool(args.get("clear"))
+    return True
+
+
+def _ops_mutate(ops: list[Any]) -> bool:
+    for item in ops:
+        if not isinstance(item, dict):
+            continue
+        args = {key: value for key, value in item.items() if key != "op"}
+        if _op_is_mutation(item.get("op"), args):
+            return True
+    return False
+
+
+def _handle_control_message(
+    msg: dict[str, Any],
+    agent: Agent,
+    store: Optional[SessionStore],
+    state: Optional[dict[str, Any]],
+    session_name: Optional[str],
+) -> dict[str, Any]:
+    """Apply a context control message in-place on the live agent.
+
+    The live ``agent.messages`` list is updated so the next model request sees
+    the edit immediately; the session file is saved through the state store.
+    Returns the context.result event fields.
+    """
+    req = msg.get("req")
+    op = msg.get("op")
+    ops = msg.get("ops")
+    try:
+        if state is not None:
+            scratch = state
+        else:
+            scratch = {
+                "session_id": session_name,
+                "revision": 0,
+                "messages": agent.messages,
+                "pending_tool_calls": [],
+            }
+        changed = True
+        if ops is not None:
+            results = apply_ops(scratch, ops)
+            changed = _ops_mutate(ops)
+            agent.messages[:] = list(scratch.get("messages", agent.messages))
+            if changed and state is not None and agent.save_callback is not None:
+                agent.save_callback(agent.messages)
+            if any(isinstance(item, dict) and item.get("op") == "system" for item in ops):
+                override = scratch.get("system_prompt")
+                agent.system_prompt = (
+                    override if isinstance(override, str) and override.strip()
+                    else getattr(agent, "default_system_prompt", agent.system_prompt)
+                )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "op": "apply",
+                "revision": scratch.get("revision", 0),
+                "results": results,
+                "count": len(agent.messages),
+            }
+        else:
+            args = msg.get("args") or {}
+            result = apply_op(scratch, op, args)
+            changed = _op_is_mutation(op, args)
+            agent.messages[:] = list(scratch.get("messages", agent.messages))
+            if changed and state is not None and agent.save_callback is not None:
+                agent.save_callback(agent.messages)
+            if op == "system":
+                override = scratch.get("system_prompt")
+                agent.system_prompt = (
+                    override if isinstance(override, str) and override.strip()
+                    else getattr(agent, "default_system_prompt", agent.system_prompt)
+                )
+            payload = {"ok": True, "op": op, "revision": scratch.get("revision", 0)}
+            for key, value in result.items():
+                if key not in ("revision", "op"):
+                    payload[key] = value
+        return _control_event_result(req, payload)
+    except ContextError as exc:
+        return _control_event_result(req, {"ok": False, "error": exc.to_dict()})
+    except Exception as exc:  # pragma: no cover - defensive
+        return _control_event_result(req, {"ok": False, "error": {"code": "internal_error", "message": str(exc)}})
+
+
 # ------------------------------------------------------------- driver mode (--drive)
 def _drive_loop(
     agent: Agent,
@@ -616,6 +714,19 @@ def _drive_loop(
         if mtype == "cancel":
             renderer.emit({"type": "run.cancelled", "run": "cancel", "exit_code": EXIT_INTERRUPTED})
             return EXIT_INTERRUPTED
+        if mtype == "context":
+            event_fields = _handle_control_message(msg, agent, store, state, session_name)
+            renderer.emit(event_fields)
+            if (
+                event_fields.get("ok")
+                and last is not None
+                and last.status == "delegated"
+                and not pending_ids_for(None)
+            ):
+                # Context edit cleared or resolved the pending calls, so the
+                # suspended turn no longer needs tool_results; a prompt is next.
+                last = RunResult(status="completed", reason="context_edit", answer=None, exit_code=EXIT_OK)
+            continue
         if mtype == "prompt":
             if want == "results":
                 renderer.emit(
@@ -852,8 +963,16 @@ def _build_agent(
     cfg: Config, ws: Workspace, shell_spec: ShellSpec, registry: ToolRegistry, client: OpenAIClient
 ):
     approval = ApprovalPolicy(cfg.approval, color=cfg.color)
-    system_prompt = build_system_prompt(cfg, ws, shell_spec, registry)
     store, session_name, state, history, notes = _setup_session(cfg, ws)
+    base_system_prompt = build_system_prompt(cfg, ws, shell_spec, registry)
+    override = (state or {}).get("system_prompt")
+    explicit_cli_prompt = bool(cfg.system_file or cfg.append_system_file)
+    if isinstance(override, str) and override.strip() and not explicit_cli_prompt:
+        # An agent edited the session's system prompt via `gpt-agent context system`.
+        # An explicit --system-file / --append-system-file on the command line wins.
+        system_prompt = override
+    else:
+        system_prompt = base_system_prompt
     if notes:
         sys.stderr.write(
             f"gpt-agent: recovered interrupted session {session_name!r}: inserted "
@@ -888,6 +1007,8 @@ def _build_agent(
         emit=renderer.emit,
         save_callback=_make_save_callback(store, state),
     )
+    # Kept so a context control message can clear the session override live.
+    agent.default_system_prompt = base_system_prompt
     return agent, renderer, store, state, session_name
 
 
@@ -962,8 +1083,12 @@ def _main(argv: Optional[list[str]]) -> int:
 
 def main(argv: Optional[list[str]] = None) -> int:
     _configure_stdio()
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "context":
+        from .context_cli import main as context_main
+        return context_main(args[1:])
     try:
-        return _main(argv)
+        return _main(args)
     except SystemExit as exc:  # argparse --help / --version / usage errors
         code = exc.code
         if code is None:

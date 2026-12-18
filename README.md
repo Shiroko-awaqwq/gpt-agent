@@ -58,9 +58,11 @@ gpt-agent --version
 | 审批 | 写文件/改文件/shell 默认询问 `[y]es / [N]o / [a]lways / [q]uit`，写操作先展示 diff、shell 先展示完整命令与 cwd |
 | 安全边界 | 文件工具限制在 workspace 内（解析符号链接/junction 后检查）；`run_shell` 明确无沙箱 |
 | 会话 | `--session NAME` 持久化、`--continue` 续聊；崩溃恢复不会重放未知状态的工具调用 |
+| 上下文编辑 | `gpt-agent context ...` 纯 JSON 查看/插入/替换/删除消息、改系统提示、批量原子修改，校验 transcript 结构 |
+| 委托与复用 | `--tools delegated` 把写操作/shell 交回主 agent；`--drive` 常驻 JSON 行协议；`AgentDriver` Python 封装 |
 | Windows 适配 | UTF-8 控制台、Windows ANSI、cmd / PowerShell / Git Bash 可选、超时杀进程树、NUL `isatty` 怪癖处理 |
 | 健壮性 | 流式 tool_calls 分片拼装、严格参数校验、超长输出 head+tail 截断、循环检测、流式/响应字节上限 |
-| 测试 | 268 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
+| 测试 | 320+ 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
 
 ### 常用示例
 
@@ -151,6 +153,25 @@ Python 调用方可以直接用 `gpt_agent.driver.AgentDriver`，它排空 stder
 
 ---
 
+## 让 agent 编辑上下文
+
+`context` 子命令纯 JSON 输出（成功/失败都是 `{"ok": ...}`），给 agent 脚本直接消费，不面向人：
+
+```bash
+gpt-agent context list --session work [--full] [--start N --end M]
+gpt-agent context show --session work --index 2
+gpt-agent context set-content --session work --index 2 --content '…' | --content-file f | --content-stdin
+gpt-agent context insert --session work --index 1 --role user --content '…' | --message-file m.json
+gpt-agent context replace --session work --index 1 --role assistant --content '…'
+gpt-agent context delete --session work --index 2 | --start 3 --end 5
+gpt-agent context clear --session work
+gpt-agent context system --session work --content '…' | --clear
+gpt-agent context apply --session work --ops-file ops.json    # 原子批处理
+gpt-agent context insert --session new --create --index 0 --role user --content '…'
+```
+
+修改前会校验 transcript 结构（tool_calls 和对应 tool 消息必须配对，挂起的调用除外），失败时原文件不动；写入使 `revision` 加一，可加 `--expect-revision N` 防并发覆盖。`system` 写入会话级提示覆盖，运行时会替代默认系统提示（显式 `--system-file` 优先）。`--drive` 模式下还可在 stdin 发 `{"type": "context", "op": "...", "args": {...}}`（或 `ops` 批量、`req` 配对）实时改正在运行的上下文，回应 `context.result` 事件；`AgentDriver.context()` / `context_ops()` 已封装。细节见 [agent.md](agent.md)。
+
 ## 输出协议与退出码
 
 | 模式 | stdout | stderr |
@@ -160,7 +181,7 @@ Python 调用方可以直接用 `gpt_agent.driver.AgentDriver`，它排空 stder
 | `--json` | 结束时一个 JSON 对象（`status` `reason` `answer` `steps` `tool_calls` `usage` `tool_errors` `tool_denials` `error` `exit_code` `session` `model` `workspace`） | 状态/错误提示 |
 | `--jsonl` | 每行一个事件 JSON | 仅审批提示（若有） |
 
-`--jsonl` 事件类型：`run.started`、`model.request`、`model.delta`、`model.turn`、`tool.call`（含 `preview`、`target`）、`tool.approval`（含 `decision`、`scope`）、`tool.result`、`context.trimmed`、`run.completed` / `run.failed`。
+`--jsonl` 事件类型：`run.started`、`model.request`、`model.delta`、`model.turn`、`tool.call`（含 `preview`、`target`）、`tool.approval`（含 `decision`、`scope`）、`tool.result`、`tool.delegate`、`run.delegated`、`context.trimmed`、`context.result`、`driver.error`、`run.completed` / `run.failed` / `run.incomplete` / `run.cancelled`。
 
 退出码：
 
@@ -173,6 +194,7 @@ Python 调用方可以直接用 `gpt_agent.driver.AgentDriver`，它排空 stder
 | 4 | OpenAI 兼容协议或 SSE 格式错误（含跨源重定向被拒、响应超限） |
 | 5 | workspace / session / 文件系统致命错误（含 session 属于别的 workspace） |
 | 6 | 未完成：`max_steps`、`max_tool_calls`、`finish_reason=length/content_filter`、空最终回答 |
+| 7 | 本轮以委托挂起结束：`run.delegated`，等主 agent 返回 tool results |
 | 124 | 请求超时（`--request-timeout`） |
 | 130 | Ctrl+C 中断 / 审批时选 `q` |
 
@@ -354,7 +376,12 @@ gpt-agent/
 │   ├── workspace.py         # 路径约束、编码/换行保持的读写编辑、搜索、原子写、diff
 │   ├── process.py           # shell 解析、有界输出采集、超时杀进程树
 │   ├── approval.py          # 交互审批策略（ask/deny/allow、always 作用域）
-│   ├── session.py           # 会话存储、原子保存、崩溃恢复
+│   ├── session.py           # 会话存储、原子保存、崩溃恢复、revision
+│   ├── toolpolicy.py        # 每个工具调用的 owner 计算（local/delegate/deny）
+│   ├── delegation.py        # driver 消息解析、结果补全、事件生成
+│   ├── driver.py            # 父进程侧驱动封装（排空 stderr、超时、context 控制）
+│   ├── context_edit.py      # 上下文编辑操作、结构校验、挂起调用维护
+│   ├── context_cli.py       # `gpt-agent context` 子命令（纯 JSON）
 │   └── render.py            # text/print/json/jsonl 渲染、终端转义、TTY/颜色判断
 └── tests/
     ├── mock_server.py       # 脚本化 OpenAI 兼容 mock 服务器（自动转 SSE / 手动分片 / 错误注入）
@@ -366,14 +393,19 @@ gpt-agent/
     ├── test_agent.py        # 循环、并行 tool_calls 顺序、错误回灌、长度截断、循环检测、裁剪
     ├── test_session.py      # 保存/加载、workspace 绑定、崩溃恢复、符号链接与大小防护
     ├── test_config.py       # 优先级、profile、校验
-    ├── test_cli.py          # 子进程端到端：模式、管道、会话、退出码、REPL、启动脚本
+    ├── test_cli.py          # 子进程端到端：模式、管道、会话、退出码、REPL、委托、context
+    ├── test_toolpolicy.py   # owner 归属与 schema 可见性
+    ├── test_delegation.py   # 委托挂起、结果注入、driver 消息解析
+    ├── test_driver.py       # AgentDriver 端到端：委托回合、context 实时编辑、超时
+    ├── test_context_edit.py # 上下文操作、原子批处理、transcript 校验
+    ├── test_context_cli.py  # `gpt-agent context` JSON 输出、退出码、revision
     └── test_render.py       # 终端转义、四种输出模式、审批消息
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -t . -v      # 268 个测试，约 15 秒
+python -m unittest discover -s tests -t . -v      # 320 个测试，约 15 秒
 python -m compileall -q gpt_agent
 ```
 

@@ -51,6 +51,23 @@ def parse_driver_line(line: str) -> dict[str, Any]:
         if not isinstance(data.get("text"), str):
             raise DriverError("prompt requires a 'text' string")
         return data
+    if msg_type == "context":
+        op = data.get("op")
+        ops = data.get("ops")
+        if op is None and ops is None:
+            raise DriverError("context requires 'op' (with optional 'args') or 'ops'")
+        if op is not None and not isinstance(op, str):
+            raise DriverError("context 'op' must be a string")
+        if ops is not None and not isinstance(ops, list):
+            raise DriverError("context 'ops' must be a list")
+        if op is not None and ops is not None:
+            raise DriverError("context takes either 'op' or 'ops', not both")
+        if "args" in data and data["args"] is not None and not isinstance(data["args"], dict):
+            raise DriverError("context 'args' must be an object")
+        req = data.get("req")
+        if req is not None and not (isinstance(req, str) or isinstance(req, int)):
+            raise DriverError("context 'req' must be a string or integer")
+        return data
     if msg_type == "cancel":
         return data
     raise DriverError(f"unknown driver message type {msg_type!r}")

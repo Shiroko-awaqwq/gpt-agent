@@ -48,6 +48,7 @@ def new_state(session_id: str, workspace_root: Path | str, model: str) -> dict[s
         "model": model,
         "messages": [],
         "pending_tool_calls": [],
+        "revision": 0,
     }
 
 
@@ -132,7 +133,20 @@ class SessionStore:
         except OSError as exc:
             raise SessionError(f"cannot create session directory {self.dir}: {exc}") from None
 
-    def load(self, name: str, expected_workspace: Path | str) -> tuple[dict[str, Any], list[str]]:
+    def load(
+        self,
+        name: str,
+        expected_workspace: Optional[Path | str],
+        *,
+        repair: bool = True,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Load a session.
+
+        ``expected_workspace=None`` skips the workspace binding check (used by
+        context tools that edit a session from anywhere). ``repair=False``
+        returns the transcript exactly as stored, so a context edit never
+        injects synthetic state_unknown results behind the caller's back.
+        """
         path = self.path(name)
         if self.dir.is_symlink():
             raise SessionError("session directory must not be a symlink")
@@ -163,16 +177,19 @@ class SessionStore:
         if not isinstance(messages, list):
             raise SessionError(f"session {name!r} has no messages list")
         workspace = state.get("workspace")
-        if not isinstance(workspace, str) or os.path.normcase(workspace) != os.path.normcase(str(expected_workspace)):
-            raise SessionError(
-                f"session {name!r} belongs to workspace {workspace!r}, not {str(expected_workspace)!r}; "
-                "refusing to mix workspaces"
-            )
+        if expected_workspace is not None:
+            if not isinstance(workspace, str) or os.path.normcase(workspace) != os.path.normcase(str(expected_workspace)):
+                raise SessionError(
+                    f"session {name!r} belongs to workspace {workspace!r}, not {str(expected_workspace)!r}; "
+                    "refusing to mix workspaces"
+                )
+        state["session_id"] = name
         pending_raw = state.get("pending_tool_calls")
         pending_ids = {c for c in pending_raw if isinstance(c, str)} if isinstance(pending_raw, list) else set()
+        if not repair:
+            return state, []
         repaired, notes = repair_incomplete(messages, pending_ids)
         state["messages"] = repaired
-        state["session_id"] = name
         if notes or pending_ids:
             # Persist the repair so the recovered transcript is stable across reloads.
             self.save(state)
@@ -186,10 +203,14 @@ class SessionStore:
         self._ensure_dir()
         if path.is_symlink():
             raise SessionError(f"refusing to write symlinked session file {session_id!r}")
-        state = {k: v for k, v in state.items() if not str(k).startswith("_")}
-        state["schema_version"] = SESSION_SCHEMA_VERSION
-        state["updated_at"] = now_iso()
-        payload = json.dumps(state, ensure_ascii=False, indent=2)
+        revision = state.get("revision", 0)
+        revision = (revision if isinstance(revision, int) and not isinstance(revision, bool) else 0) + 1
+        state["revision"] = revision
+        cleaned = {k: v for k, v in state.items() if not str(k).startswith("_")}
+        cleaned["schema_version"] = SESSION_SCHEMA_VERSION
+        cleaned["revision"] = revision
+        cleaned["updated_at"] = now_iso()
+        payload = json.dumps(cleaned, ensure_ascii=False, indent=2)
         tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:

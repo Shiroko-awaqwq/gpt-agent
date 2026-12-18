@@ -21,6 +21,7 @@ Deadlock guards built in here:
 
 from __future__ import annotations
 
+import itertools
 import json
 import queue
 import subprocess
@@ -69,6 +70,7 @@ class AgentDriver:
         self._events: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
         self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
         self._reader: Optional[threading.Thread] = None
+        self._request_ids = itertools.count(1)
 
     # ------------------------------------------------------------ process life
     def start(self) -> "AgentDriver":
@@ -151,6 +153,38 @@ class AgentDriver:
 
     def cancel(self) -> None:
         self.send({"type": "cancel"})
+
+    def context(self, op: str, args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Run one context operation in the live process and return its result.
+
+        The child answers with a ``context.result`` event; this call blocks
+        until it arrives (or raises TimeoutError / DriverClosed).
+        """
+        request_id = next(self._request_ids)
+        self.send({"type": "context", "req": request_id, "op": op, "args": args or {}})
+        return self._wait_for_result(request_id)
+
+    def context_ops(self, ops: list[dict[str, Any]]) -> dict[str, Any]:
+        """Run an atomic batch of context operations and return its result."""
+        request_id = next(self._request_ids)
+        self.send({"type": "context", "req": request_id, "ops": ops})
+        return self._wait_for_result(request_id)
+
+    def context_list(self, *, full: bool = False, start: Optional[int] = None, end: Optional[int] = None) -> dict[str, Any]:
+        args: dict[str, Any] = {"full": full}
+        if start is not None:
+            args["start"] = start
+        if end is not None:
+            args["end"] = end
+        return self.context("list", args)
+
+    def _wait_for_result(self, request_id: int) -> dict[str, Any]:
+        while True:
+            event = self.read_event()
+            if event is None:
+                raise DriverClosed("gpt-agent closed before answering the context request")
+            if event.get("type") == "context.result" and event.get("req") == request_id:
+                return event
 
     def read_event(self) -> Optional[dict[str, Any]]:
         """Read one event, or None on EOF. Waits at most ``timeout`` seconds."""
