@@ -62,7 +62,7 @@ gpt-agent --version
 | 委托与复用 | `--tools delegated` 把写操作/shell 交回主 agent；`--drive` 常驻 JSON 行协议；`AgentDriver` Python 封装 |
 | Windows 适配 | UTF-8 控制台、Windows ANSI、cmd / PowerShell / Git Bash 可选、超时杀进程树、NUL `isatty` 怪癖处理 |
 | 健壮性 | 流式 tool_calls 分片拼装、严格参数校验、超长输出 head+tail 截断、循环检测、流式/响应字节上限 |
-| 测试 | 320+ 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
+| 测试 | 366 个 stdlib unittest，全部走本地 mock 服务器，不消耗真实 API 额度 |
 
 ### 常用示例
 
@@ -197,6 +197,31 @@ gpt-agent capabilities --custom-tools tools.json --schema
 
 输出 `{"ok":true,"mode":"...","workspace":"...","tools":[{"name","owner","visible","read_only","reason", ...}]}`，加 `--schema` 时附 `description` 和 `parameters`。不需要 API key。
 
+## agent 间协同：`serve` 与 `delegate_task`
+
+反向层：让别的 agent 把任务交给 gpt-agent，或者让 gpt-agent 把子任务交给别的 agent。
+
+**`gpt-agent serve`**：JSON 行任务服务器。启动时输出一行 `ready`，之后 stdin 收任务消息、stdout 回协议消息（进度事件包在 `{"type":"event","task":...}` 里，不会混进裸事件）：
+
+```json
+{"type":"ready","protocol":1,"pid":123,"workspace":"/w","tools":[...],"collaborators":[],"delegation_depth":0,"max_delegation_depth":2}
+{"type":"task","id":"t1","task":"把 tests 修好","session":"optional"}
+```
+
+结果是一次性的 `{"type":"result","id":"t1","ok":true,"status":"completed","answer":"..."}`。若这轮里有挂起的委托调用（`--tools delegated` 等），先回 `{"type":"delegated","id":"t1","pending_tool_calls":[...]}`，调用方用 `{"type":"tool_results","id":"t1","results":{...}}` 回答，或者 `{"type":"cancel","id":"t1"}` 中止；调用方直接关 stdin 就记 `state_unknown`。`{"type":"list"}` 返回 `info`，`{"type":"shutdown"}` 返回 `bye` 并退出。任务一次一个顺序处理。超时、错误都变成 `result` 里的 `ok:false` + `error.code`，服务器不崩。
+
+**`delegate_task` 工具**：当配置了协作者时自动出现在工具列表里，模型可以调用它把自包含子任务交给另一个 agent（对方也是 `serve` 协议进程），拿回答案继续。协作者配置：
+
+```toml
+# config.toml
+[collaborators.coder]
+argv = ["python", "-m", "gpt_agent", "serve", "--cwd", "/path/to/proj"]
+description = "写代码的那个"
+timeout = 120
+```
+
+也支持 `--collaborators collabs.json`（`{"coder": {"argv": [...], "timeout": 120}}`）和 `max_delegation_depth` / `--max-delegation-depth N`（默认 2）。每嵌套一层 `GPT_AGENT_DELEGATION_DEPTH` 加一，到上限后再调 `delegate_task` 会直接返回 `delegation_depth_exceeded`，避免无限互相委托。子任务里的委托调用不会由内层自己执行，而是返回 `nested_delegation_unsupported`。协作者启动失败、超时、中途退出都会变成工具结果里的 `ok:false` 和对应错误码（`collaborator_start_failed` / `delegation_timeout` / `collaborator_failed`）。
+
 ## 输出协议与退出码
 
 | 模式 | stdout | stderr |
@@ -294,7 +319,7 @@ reasoning_effort = "low"
 gpt-agent --profile fast "解释这个报错"
 ```
 
-允许的键：`api_key` `base_url` `model` `reasoning_effort` `max_tokens` `request_timeout` `shell_timeout` `max_steps` `max_tool_calls` `max_tool_output` `max_context_chars` `approval` `shell` `tools` `tool_owners` `color` `stream`；未知键会直接报错，避免拼写错误静默失效。
+允许的键：`api_key` `base_url` `model` `reasoning_effort` `max_tokens` `request_timeout` `shell_timeout` `max_steps` `max_tool_calls` `max_tool_output` `max_context_chars` `approval` `shell` `tools` `tool_owners` `custom_tools` `collaborators` `max_delegation_depth` `color` `stream`；未知键会直接报错，避免拼写错误静默失效。
 
 环境变量：`MODELFLARE_API_KEY`、`MODELFLARE_BASE_URL`、`MODELFLARE_MODEL`、`GPT_AGENT_HOME`。
 
@@ -318,6 +343,13 @@ gpt-agent --profile fast "解释这个报错"
 | `--max-tool-calls N` | 100 | 每次任务最多工具调用数 |
 | `--max-tool-output BYTES` | 65536 | 单次工具结果回传给模型的最大字节数 |
 | `--max-context-chars CHARS` | 800000 | 请求历史近似字符预算，超出时丢最旧的完整 user 轮次 |
+| `--collaborators PATH` | — | JSON 协作者表，启用 `delegate_task` |
+| `--max-delegation-depth N` | 2 | 嵌套委托最深几层 |
+| `--custom-tools PATH` | — | 只存在于主 agent 一侧的工具定义 JSON |
+| `--tool-owner NAME=local\|delegate\|deny` | — | 按工具覆盖归属（可重复） |
+| `--drive` | 关 | stdin 收 driver JSON 消息、stdout 只出事件流 |
+| `--tool-results PATH` | — | 配合 `--drive`，恢复时先注入挂起调用的结果 |
+| `--capabilities` / `--sessions` / `--context`（子命令） | — | `capabilities`、`sessions`、`context` 为顶层子命令，非选项 |
 | `--approval ask\|deny\|allow` / `-y, --yes` | ask | 审批策略；`--yes` 即 allow |
 | `--shell auto\|cmd\|powershell\|bash` | auto | `run_shell` 的解释器 |
 | `--tools all\|readonly\|none` | all | 启用全部 / 仅只读 / 禁用工具 |
@@ -407,6 +439,10 @@ gpt-agent/
 │   ├── driver.py            # 父进程侧驱动封装（排空 stderr、超时、context 控制）
 │   ├── context_edit.py      # 上下文编辑操作、结构校验、挂起调用维护
 │   ├── context_cli.py       # `gpt-agent context` 子命令（纯 JSON）
+│   ├── sessions_cli.py      # `gpt-agent sessions` 列表（纯 JSON）
+│   ├── capabilities_cli.py  # `gpt-agent capabilities` 工具/协作者列表（纯 JSON）
+│   ├── collab.py            # 协作者配置解析、serve 客户端（delegate_task 后端）、深度限制
+│   ├── serve_cli.py         # `gpt-agent serve` JSON 行任务服务器
 │   └── render.py            # text/print/json/jsonl 渲染、终端转义、TTY/颜色判断
 └── tests/
     ├── mock_server.py       # 脚本化 OpenAI 兼容 mock 服务器（自动转 SSE / 手动分片 / 错误注入）
@@ -424,13 +460,17 @@ gpt-agent/
     ├── test_driver.py       # AgentDriver 端到端：委托回合、context 实时编辑、超时
     ├── test_context_edit.py # 上下文操作、原子批处理、transcript 校验
     ├── test_context_cli.py  # `gpt-agent context` JSON 输出、退出码、revision
+    ├── test_capabilities_cli.py  # capabilities JSON、owner、协作者
+    ├── test_collab.py       # 协作者解析、运行器、超时/退出/嵌套委托
+    ├── test_delegate_task_tool.py # delegate_task 工具 schema 与执行
+    ├── test_serve_cli.py    # serve 协议：ready/task/event/delegated/result/shutdown
     └── test_render.py       # 终端转义、四种输出模式、审批消息
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -t . -v      # 320 个测试，约 15 秒
+python -m unittest discover -s tests -t . -v      # 366 个测试，约 20 秒
 python -m compileall -q gpt_agent
 ```
 

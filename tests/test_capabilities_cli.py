@@ -77,6 +77,19 @@ class CapabilitiesCliTests(unittest.TestCase):
         self.assertTrue(by_name["ask_oracle"]["visible"])
         self.assertIn("without local executor", by_name["ask_oracle"]["reason"])
 
+    def test_collaborators_add_delegate_task(self):
+        spec = self.root / "collabs.json"
+        spec.write_text(json.dumps({
+            "helper": {"argv": ["python", "fake.py"], "description": "helper agent"}
+        }), encoding="utf-8")
+        proc, payload = self.caps("--collaborators", str(spec))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        by_name = {t["name"]: t for t in payload["tools"]}
+        self.assertIn("delegate_task", by_name)
+        self.assertEqual(by_name["delegate_task"]["owner"], "local")
+        self.assertEqual(payload["collaborators"][0]["name"], "helper")
+        self.assertEqual(payload["max_delegation_depth"], 2)
+
     def test_bad_owner_is_usage_error(self):
         proc, payload = self.caps("--tool-owner", "write_file=lol")
         self.assertEqual(proc.returncode, 2)

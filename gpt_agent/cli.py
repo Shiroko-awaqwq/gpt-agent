@@ -14,6 +14,7 @@ from . import __version__
 from .agent import Agent, AgentOptions
 from .approval import ApprovalPolicy
 from .client import OpenAIClient
+from .collab import CollaboratorRunner
 from .config import Config, resolve_config
 from .models import (
     AgentError,
@@ -85,6 +86,16 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}")
     if value < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {text!r}")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}")
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {text!r}")
     return value
 
 
@@ -198,6 +209,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--custom-tools", dest="custom_tools", metavar="PATH", default=None,
         help="JSON file defining extra tools that can only be delegated to the main agent.",
+    )
+    parser.add_argument(
+        "--collaborators", metavar="PATH", default=None,
+        help="JSON file defining collaborator agents (name -> {argv, description?, timeout?}) for delegate_task.",
+    )
+    parser.add_argument(
+        "--max-delegation-depth", dest="max_delegation_depth", type=_non_negative_int, default=None,
+        metavar="N", help="How many nested delegations are allowed (default: 2).",
     )
     parser.add_argument(
         "--tool-owner", dest="tool_owner", action="append", default=None, metavar="NAME=OWNER",
@@ -338,7 +357,14 @@ def build_system_prompt(
         f"- Shell for run_shell: {shell_spec.describe()}\n"
         f"- Enabled tools: {tools_line}\n"
         f"- Delegated tools (calls are handed to the main agent, not executed here): {delegated_line}\n"
-        "- Some tools only exist on the main agent's side and can never run here.\n\n"
+        "- Some tools only exist on the main agent's side and can never run here.\n"
+        + (
+            "- delegate_task hands a self-contained subtask to another configured agent; use it when "
+            "a separate agent/session is better suited than doing the work yourself.\n"
+            if "delegate_task" in registry.specs
+            else ""
+        )
+        + "\n"
         "Working rules:\n"
         "- File tools are restricted to paths inside the workspace root unless the user explicitly allowed outside access.\n"
         "- run_shell runs commands with the current user's full permissions and is not sandboxed. "
@@ -1035,11 +1061,15 @@ def _main(argv: Optional[list[str]]) -> int:
         cfg.model,
         request_timeout=cfg.request_timeout,
     )
+    runner = CollaboratorRunner(
+        cfg.collaborators, depth=cfg.delegation_depth, max_depth=cfg.max_delegation_depth
+    )
     context = ToolContext(
         workspace=ws,
         shell=shell_spec,
         max_output=cfg.max_tool_output,
         shell_timeout=cfg.shell_timeout,
+        collaborators=runner,
     )
     policy = ToolPolicy(cfg.tools, overrides=cfg.tool_owners)
     custom_specs = None
@@ -1095,6 +1125,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args and args[0] == "capabilities":
         from .capabilities_cli import main as capabilities_main
         return capabilities_main(args[1:])
+    if args and args[0] == "serve":
+        from .serve_cli import main as serve_main
+        return serve_main(args[1:])
     try:
         return _main(args)
     except SystemExit as exc:  # argparse --help / --version / usage errors

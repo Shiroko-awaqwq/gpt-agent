@@ -177,6 +177,24 @@ gpt-agent context insert --session new --create --index 0 --role user --content 
 
 孩子（gpt-agent）回 `{"type":"context.result","req":1,"ok":true,"op":"set_content","revision":3,...}`；失败时 `ok:false` 带同样结构的 `error`。`req` 原样回显，方便配对（`AgentDriver.context()` 和 `context_ops()` 已封装）。编辑掉挂起调用后该轮挂起状态解除，可以直接发下一个 `prompt`。
 
+## 协同：给别人用（`serve`）与用别人（`delegate_task`）
+
+`gpt-agent serve` 把一次运行变成常驻的任务服务器，JSON 行协议：
+
+| 方向 | 消息 |
+|---|---|
+| 启动 | `{"type":"ready","protocol":1,"pid":…,"workspace":…,"tools":[…],"collaborators":[…],"delegation_depth":0,"max_delegation_depth":2}` |
+| 调用方→ | `{"type":"task","id":"t1","task":"…","session"?:"name"}` |
+| 服务→ | `{"type":"event","task":"t1","event":{原 jsonl 事件}}`（进度） |
+| 服务→ | `{"type":"delegated","id":"t1","protocol":1,"pending_tool_calls":[…]}`（挂起，等调用方跑工具） |
+| 调用方→ | `{"type":"tool_results","id":"t1","results":{…}}` 或 `{"type":"cancel","id":"t1"}` |
+| 服务→ | `{"type":"result","id":"t1","ok":true|false,"status":…,"answer"?:…,"error"?:{…},"steps":…}`（最终） |
+| 控制 | `{"type":"list"}`→`info`；`{"type":"shutdown"}`→`bye` |
+
+一次处理一个任务；任务之间 stdin 只读控制/任务消息。调用方在挂起时关 stdin：挂起的调用记 `state_unknown` 后退出。非法 JSON、未知消息类型、错配 `id` 都回 `error` 事件，服务器继续跑。
+
+反方向：配置 `[collaborators.NAME]`（或 `--collaborators file.json`）后注册表自动多出 `delegate_task(task, collaborator?, timeout?)` 工具（`read_only=true`，本地执行）。它用同样的 `serve` 协议拉起协作者、发 task、等 result，把 `{"ok":true,"collaborator":…,"answer":…}` 作为工具结果交给模型。嵌套层数由环境变量 `GPT_AGENT_DELEGATION_DEPTH` 传递（子进程值 = 当前 + 1），到 `max_delegation_depth` 后拒绝，返回 `delegation_depth_exceeded`。协作者若回 `delegated`（它内部也想把工具交回调用方），这里固定回答 `nested_delegation_unsupported`，不递归执行。没有配置协作者时 `delegate_task` 不出现。
+
 ## 失败、中断与恢复
 
 - 进程在挂起时被主 agent 关掉、stdin EOF：所有挂起调用记为 `state_unknown` 的 `tool` 结果，然后正常结束。不重试，不假装成功。
@@ -205,4 +223,6 @@ gpt-agent context insert --session new --create --index 0 --role user --content 
 | `gpt_agent/driver.py` | 父进程侧封装 `AgentDriver` |
 | `gpt_agent/session.py` | `pending_tool_calls` 持久化与恢复 |
 | `gpt_agent/cli.py` | `--tools` / `--tool-owner` / `--drive` / `--tool-results`、事件、驱动循环 |
-| `gpt_agent/config.py` | `[tool_owners]`、profile 覆盖 |
+| `gpt_agent/config.py` | `[tool_owners]`、`[collaborators]`、profile 覆盖 |
+| `gpt_agent/collab.py` | 协作者解析、serve 协议客户端（`delegate_task` 后端）、深度限制 |
+| `gpt_agent/serve_cli.py` | `gpt-agent serve` JSON 行任务服务器 |

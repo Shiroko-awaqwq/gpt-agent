@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from .collab import CollaboratorSpec, current_depth, parse_collaborators
 from .models import UsageError
 
 DEFAULT_BASE_URL = "https://origin.modelflare.dev/v1"
@@ -29,6 +30,7 @@ DEFAULT_MAX_STEPS = 20
 DEFAULT_MAX_TOOL_CALLS = 100
 DEFAULT_MAX_TOOL_OUTPUT = 65536
 DEFAULT_MAX_CONTEXT_CHARS = 800_000
+DEFAULT_MAX_DELEGATION_DEPTH = 2
 
 VALID_EFFORTS = ("low", "medium", "high", "none")
 VALID_APPROVAL = ("ask", "deny", "allow")
@@ -56,6 +58,8 @@ CONFIG_KEYS = frozenset(
         "tools",
         "tool_owners",
         "custom_tools",
+        "collaborators",
+        "max_delegation_depth",
         "color",
         "stream",
     }
@@ -100,6 +104,9 @@ class Config:
     tools: str
     tool_owners: dict[str, str]
     custom_tools_file: Optional[str]
+    collaborators: dict[str, CollaboratorSpec]
+    max_delegation_depth: int
+    delegation_depth: int
     drive: bool
     tool_results: Optional[str]
     color: str
@@ -192,6 +199,23 @@ def _validate_tool_owners(raw: Any, where: str) -> dict[str, str]:
     return out
 
 
+def _load_collaborators_file(path_str: Any) -> dict[str, CollaboratorSpec]:
+    import json
+
+    if not isinstance(path_str, str) or not path_str:
+        raise UsageError("--collaborators expects a JSON file path")
+    path = Path(path_str).expanduser()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"cannot read --collaborators {path_str!r}: {exc}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise UsageError(f"--collaborators {path_str!r} is not valid JSON: {exc}") from None
+    return parse_collaborators(data, f"--collaborators {path_str!r}")
+
+
 def validate_base_url(url: Any, allow_insecure_http: bool) -> str:
     if not isinstance(url, str) or not url.strip():
         raise UsageError("base_url must be a non-empty string")
@@ -227,6 +251,10 @@ def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
     settings: dict[str, Any] = {k: table[k] for k in CONFIG_KEYS if k in table}
     owners: dict[str, str] = {}
     custom_file = table.get("custom_tools")
+    collaborators: dict[str, CollaboratorSpec] = {}
+    raw_collab = table.get("collaborators")
+    if raw_collab is not None:
+        collaborators.update(parse_collaborators(raw_collab, str(config_path)))
     raw_owners = table.get("tool_owners")
     if raw_owners is not None:
         owners.update(_validate_tool_owners(raw_owners, str(config_path)))
@@ -245,6 +273,9 @@ def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
             owners.update(_validate_tool_owners(profile_owners, f"profile {profile_name!r}"))
         if "custom_tools" in profile_table:
             custom_file = profile_table["custom_tools"]
+        profile_collab = profile_table.get("collaborators")
+        if profile_collab is not None:
+            collaborators.update(parse_collaborators(profile_collab, f"profile {profile_name!r}"))
 
     env = os.environ
     if env.get("MODELFLARE_API_KEY"):
@@ -267,6 +298,7 @@ def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
         "approval": "approval",
         "shell": "shell",
         "tools": "tools",
+        "max_delegation_depth": "max_delegation_depth",
         "color": "color",
     }
     for attr, key in cli_map.items():
@@ -279,6 +311,8 @@ def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
         settings["stream"] = ns.stream
     if getattr(ns, "custom_tools", None) is not None:
         custom_file = ns.custom_tools
+    if getattr(ns, "collaborators", None) is not None:
+        collaborators.update(_load_collaborators_file(ns.collaborators))
     if custom_file is not None and not isinstance(custom_file, str):
         raise UsageError("custom_tools must be a path string")
     if getattr(ns, "yes", None):
@@ -349,6 +383,14 @@ def resolve_config(ns: Any, *, require_api_key: bool = True) -> Config:
         tools=_as_choice("tools", settings.get("tools", "all"), VALID_TOOLS),
         tool_owners=owners,
         custom_tools_file=custom_file,
+        collaborators=collaborators,
+        max_delegation_depth=_as_int(
+            "max_delegation_depth",
+            settings.get("max_delegation_depth", DEFAULT_MAX_DELEGATION_DEPTH),
+            0,
+            10,
+        ),
+        delegation_depth=current_depth(env),
         drive=bool(getattr(ns, "drive", None)),
         tool_results=getattr(ns, "tool_results", None),
         color=_as_choice("color", settings.get("color", "auto"), VALID_COLOR),

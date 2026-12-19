@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 
 from . import process
 from .approval import ApprovalPolicy, ApprovalRequest
+from .collab import CollaboratorRunner
 from .models import AgentError, ToolCall, ToolResult, UsageError, UserQuit
 from .protocol import strict_json_loads
 from .toolpolicy import ToolPolicy, ToolRouting
@@ -24,6 +25,7 @@ class ToolContext:
     shell: process.ShellSpec
     max_output: int
     shell_timeout: float
+    collaborators: Optional["CollaboratorRunner"] = None
 
 
 @dataclass
@@ -162,6 +164,32 @@ def _h_run_shell(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[
         timeout=float(timeout),
         max_output=ctx.max_output,
     )
+
+
+def _h_delegate_task(args: dict[str, Any], ctx: ToolContext, dry_run: bool) -> dict[str, Any]:
+    runner = ctx.collaborators
+    if runner is None or not runner.specs:
+        raise AgentError("no_collaborators", code="no_collaborators")
+    if dry_run:
+        return {
+            "kind": "delegated_task",
+            "collaborator": args.get("collaborator") or sorted(runner.specs)[0],
+            "task": str(args.get("task", ""))[:200],
+            "depth": runner.depth,
+            "max_depth": runner.max_depth,
+        }
+    result = runner.run(
+        args["task"],
+        collaborator=args.get("collaborator"),
+        timeout=args.get("timeout"),
+    )
+    if not result.get("ok"):
+        err = result.get("error") if isinstance(result.get("error"), dict) else {}
+        raise AgentError(
+            str(err.get("message") or "delegation failed"),
+            code=str(err.get("code") or "delegation_failed"),
+        )
+    return result
 
 
 # ------------------------------------------------------------------------- specs
@@ -337,6 +365,44 @@ def _build_specs(ctx: ToolContext) -> dict[str, ToolSpec]:
             handler=_h_run_shell,
         ),
     ]
+    if ctx.collaborators is not None and ctx.collaborators.specs:
+        names = ", ".join(ctx.collaborators.names())
+        specs.append(
+            ToolSpec(
+                name="delegate_task",
+                description=(
+                    "Delegate a self-contained subtask to another configured AI agent and get its "
+                    "answer back. Use it when the task benefits from a separate agent/session or a "
+                    f"specialized collaborator. Configured collaborators: {names}. "
+                    f"Delegation depth {ctx.collaborators.depth}/{ctx.collaborators.max_depth}."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000,
+                            "description": "Complete, self-contained task description for the other agent.",
+                        },
+                        "collaborator": {
+                            "type": "string",
+                            "description": f"Collaborator name; one of: {names}. Card default: the first.",
+                        },
+                        "timeout": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 3600,
+                            "description": "Timeout in seconds; defaults to the collaborator's configured timeout.",
+                        },
+                    },
+                    "required": ["task"],
+                    "additionalProperties": False,
+                },
+                read_only=True,
+                handler=_h_delegate_task,
+            )
+        )
     return {spec.name: spec for spec in specs}
 
 

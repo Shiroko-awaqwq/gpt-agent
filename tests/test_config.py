@@ -223,6 +223,56 @@ class ConfigFileTests(ConfigTestBase):
         with self.assertRaises(UsageError):
             self.resolve()
 
+    def test_collaborators_from_config_and_file(self):
+        self.write_config(
+            '[collaborators.fake]\n'
+            'argv = ["python", "fake.py"]\n'
+            'description = "fake agent"\n'
+            'timeout = 30\n'
+        )
+        cfg = self.resolve()
+        self.assertEqual(list(cfg.collaborators), ["fake"])
+        self.assertEqual(cfg.collaborators["fake"].argv, ["python", "fake.py"])
+        self.assertEqual(cfg.collaborators["fake"].timeout, 30.0)
+        self.assertEqual(cfg.collaborators["fake"].description, "fake agent")
+        self.assertEqual(cfg.max_delegation_depth, 2)
+        self.assertEqual(cfg.delegation_depth, 0)
+
+        other = Path(self.tmp.name) / "collabs.json"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text('{"second": {"argv": ["python", "other.py"]}}', encoding="utf-8")
+        cfg = self.resolve("--collaborators", str(other), "--max-delegation-depth", "5")
+        self.assertEqual(sorted(cfg.collaborators), ["fake", "second"])
+        self.assertEqual(cfg.max_delegation_depth, 5)
+
+        cfg = self.resolve("--max-delegation-depth", "0")
+        self.assertEqual(cfg.max_delegation_depth, 0)
+
+    def test_collaborators_in_profile_and_bad_shapes(self):
+        self.write_config(
+            '[profiles.p]\n'
+            '[profiles.p.collaborators.slow]\n'
+            'argv = ["python", "slow.py"]\n'
+            'timeout = 10\n'
+        )
+        cfg = self.resolve("--profile", "p")
+        self.assertIn("slow", cfg.collaborators)
+
+        self.write_config('[collaborators.bad]\nargv = []\n')
+        with self.assertRaises(UsageError):
+            self.resolve()
+
+        self.write_config('[collaborators.bad]\n')
+        with self.assertRaises(UsageError):
+            self.resolve()
+
+    def test_delegation_depth_env(self):
+        from gpt_agent.collab import DEPTH_ENV
+
+        with mock.patch.dict(os.environ, {DEPTH_ENV: "2"}):
+            cfg = self.resolve()
+        self.assertEqual(cfg.delegation_depth, 2)
+
     def test_drive_flag(self):
         cfg = self.resolve("--drive")
         self.assertTrue(cfg.drive)

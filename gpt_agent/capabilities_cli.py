@@ -12,6 +12,7 @@ import json
 import sys
 from typing import Any, Optional
 
+from .collab import CollaboratorRunner
 from .config import resolve_config
 from .models import AgentError
 from .process import resolve_shell
@@ -39,6 +40,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="per-tool owner override: local, delegate or deny (repeatable)")
     parser.add_argument("--custom-tools", dest="custom_tools", metavar="PATH", default=None,
                         help="JSON file of delegate-only custom tool definitions")
+    parser.add_argument("--collaborators", metavar="PATH", default=None,
+                        help="JSON file defining collaborator agents for delegate_task")
     parser.add_argument("--config", metavar="PATH", default=None, help="path to a TOML config file")
     parser.add_argument("--profile", metavar="NAME", default=None, help="config profile")
     parser.add_argument("--schema", action="store_true", default=False, help="include full JSON schemas")
@@ -75,6 +78,7 @@ def _run(argv: list[str]) -> int:
     main_ns.drive = False
     main_ns.tool_results = None
     main_ns.custom_tools = ns.custom_tools
+    main_ns.collaborators = ns.collaborators
 
     try:
         cfg = resolve_config(main_ns, require_api_key=False)
@@ -83,8 +87,12 @@ def _run(argv: list[str]) -> int:
     except AgentError as exc:
         return _fail(exc.code, exc.message, exit_code=exc.exit_code)
 
+    runner = CollaboratorRunner(
+        cfg.collaborators, depth=cfg.delegation_depth, max_depth=cfg.max_delegation_depth
+    )
     context = ToolContext(
-        workspace=ws, shell=shell_spec, max_output=cfg.max_tool_output, shell_timeout=cfg.shell_timeout
+        workspace=ws, shell=shell_spec, max_output=cfg.max_tool_output, shell_timeout=cfg.shell_timeout,
+        collaborators=runner,
     )
     policy = ToolPolicy(cfg.tools, overrides=cfg.tool_owners)
     custom_specs = None
@@ -118,6 +126,16 @@ def _run(argv: list[str]) -> int:
         "mode": policy.mode,
         "workspace": str(ws.root),
         "tools": tools,
+        "collaborators": [
+            {
+                "name": name,
+                "description": spec.description,
+                "timeout": spec.timeout,
+            }
+            for name, spec in sorted(runner.specs.items())
+        ],
+        "delegation_depth": runner.depth,
+        "max_delegation_depth": runner.max_depth,
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
